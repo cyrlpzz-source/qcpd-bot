@@ -248,6 +248,52 @@ let cookiesReady = false;
 // Only tv_simul and mweb_safari still served WebM/Opus when this was written.
 const PLAYER_CLIENT = (process.env.YTDLP_PLAYER_CLIENT || "").trim();
 
+// The stream command can name the track it is downloading, which saves a
+// second yt-dlp run (several seconds and a whole YouTube page) per link.
+// Builds older than the 2023 print options have it switched off at startup.
+let canPrintMeta = true;
+const META_TEMPLATE = "%(id)s\t%(title)s\t%(duration)s";
+let metaSeq = 0;
+
+function supportsMetaPrint(version) {
+  const parts = String(version).split(/[.\s]+/).map((part) => Number.parseInt(part, 10));
+  if (!parts.length || !Number.isFinite(parts[0])) return false;
+  return parts[0] > 2023 || (parts[0] === 2023 && Number.isFinite(parts[1]) && parts[1] >= 7);
+}
+
+function readMeta(file) {
+  let text = "";
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return null; // not flushed yet, or the flag was ignored
+  }
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    /* already gone */
+  }
+  const [id, title, duration] = text.trim().split("\t");
+  if (!title || title === "NA") return null;
+  const seconds = Number.parseInt(duration, 10);
+  return {
+    id: id && id !== "NA" ? id : "",
+    title: title.trim(),
+    duration: Number.isFinite(seconds) && seconds > 0 ? seconds : null,
+  };
+}
+
+// A hard kill mid-stream is the only way these survive, and /data is small.
+function sweepMetaFiles() {
+  try {
+    for (const name of fs.readdirSync(DATA_DIR)) {
+      if (name.startsWith(".yt-meta-")) fs.unlinkSync(path.join(DATA_DIR, name));
+    }
+  } catch {
+    /* nothing readable to clean */
+  }
+}
+
 function baseArgs(extra = []) {
   const args = ["--no-warnings", "--no-progress", ...extra, ...ytFlags];
   if (PLAYER_CLIENT) args.push("--extractor-args", `youtube:player_client=${PLAYER_CLIENT}`);
@@ -290,6 +336,12 @@ function toTrack(entry, url) {
     url: url || `https://www.youtube.com/watch?v=${entry.id}`,
     duration: entry.duration || null,
   };
+}
+
+// A bare link starts with no title until the stream reports one; a track
+// queued behind another can still be nameless when the queue is printed.
+function titleOf(track) {
+  return (track && String(track.title || "").trim()) || "Unknown title";
 }
 
 function isUrl(input) {
@@ -355,7 +407,19 @@ const SOURCE_ATTEMPTS = [
 
 function startAudioStream(url, attempt) {
   return new Promise((resolve, reject) => {
-    const ytArgs = baseArgs(["--no-playlist", "-f", attempt.format, "-o", "-"]);
+    // Only the passthrough attempts carry a container header yt-dlp can name
+    // before the download; the transcode attempt pipes through ffmpeg anyway.
+    const metaFile = canPrintMeta && !attempt.transcode
+      ? path.join(DATA_DIR, `.yt-meta-${process.pid}-${++metaSeq}.txt`)
+      : null;
+    const ytArgs = baseArgs([
+      "--no-playlist",
+      "-f",
+      attempt.format,
+      ...(metaFile ? ["--no-simulate", "--print-to-file", META_TEMPLATE, metaFile] : []),
+      "-o",
+      "-",
+    ]);
     const yt = spawn(YTDLP, ytArgs.concat(["--", url]), { stdio: ["ignore", "pipe", "pipe"] });
 
     let ffmpeg = null;
@@ -379,6 +443,13 @@ function startAudioStream(url, attempt) {
       for (const child of [yt, ffmpeg]) {
         try {
           if (child && !child.killed) child.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }
+      if (metaFile) {
+        try {
+          fs.unlinkSync(metaFile);
         } catch {
           /* already gone */
         }
@@ -421,7 +492,7 @@ function startAudioStream(url, attempt) {
       audio.removeListener("data", onFirstData);
       audio.pause();
       audio.unshift(chunk);
-      resolve({ stream: audio, inputType: attempt.inputType, kill });
+      resolve({ stream: audio, inputType: attempt.inputType, kill, meta: metaFile ? readMeta(metaFile) : null });
     };
     audio.on("data", onFirstData);
 
@@ -475,6 +546,7 @@ class MusicSession {
     this.token = 0;
     this.starting = false;
     this.failures = 0;
+    this.lastError = null;
     this.pausedForEmptyRoom = false;
     this.destroyed = false;
     this.timers = {};
@@ -571,49 +643,63 @@ class MusicSession {
   }
 
   async playNext() {
-    if (this.destroyed || this.starting) return;
+    if (this.destroyed || this.starting) return null;
 
     if (this.failures >= 4) {
       this.queue = [];
       this.failures = 0;
       logError(`guild ${this.guildId}: stopped after 4 failed tracks`);
-      return;
+      return null;
     }
 
     const track = this.queue.shift();
     if (!track) {
       this.current = null;
       this.scheduleIdleLeave();
-      return;
+      return null;
     }
 
     this.starting = true;
     this.current = track;
+    this.lastError = null;
     const token = ++this.token;
 
     try {
       const audio = await openTrackStream(track.url);
       if (token !== this.token) {
         audio.kill();
-        return;
+        this.starting = false;
+        // A skip can land while this track is still loading. The Idle event
+        // that would advance fires before `starting` clears, so do it here.
+        if (!this.destroyed && !this.current && this.queue.length) {
+          this.setTimer("advance", () => this.playNext().catch(() => {}), 50);
+        }
+        return null;
+      }
+      if (audio.meta) {
+        if (audio.meta.title) track.title = audio.meta.title;
+        if (audio.meta.duration && !track.duration) track.duration = audio.meta.duration;
+        if (audio.meta.id && !track.id) track.id = audio.meta.id;
       }
       this.process = audio;
       this.player.play(
         createAudioResource(audio.stream, { inputType: audio.inputType, inlineVolume: false })
       );
-      log(`guild ${this.guildId}: playing "${track.title}" (${audio.inputType})`);
+      log(`guild ${this.guildId}: playing "${titleOf(track)}" (${audio.inputType})`);
     } catch (error) {
       this.current = null;
+      this.lastError = error;
       this.failures++;
-      logError(`guild ${this.guildId}: could not start "${track.title}": ${error.message}`);
+      logError(`guild ${this.guildId}: could not start "${titleOf(track)}": ${error.message}`);
       this.starting = false;
       if (token === this.token && this.queue.length) {
         this.setTimer("advance", () => this.playNext().catch(() => {}), 300);
       }
-      return;
+      return null;
     }
 
     this.starting = false;
+    return track;
   }
 
   killProcess() {
@@ -886,7 +972,7 @@ client.on("messageCreate", async (message) => {
       return respond(
         message,
         session.player.pause()
-          ? `⏸️ Paused: **${session.current.title}**`
+          ? `⏸️ Paused: **${titleOf(session.current)}**`
           : "I couldn't pause right now."
       );
     }
@@ -897,13 +983,13 @@ client.on("messageCreate", async (message) => {
       }
       return respond(
         message,
-        session.player.unpause() ? `▶️ Resumed: **${session.current.title}**` : "I couldn't resume right now."
+        session.player.unpause() ? `▶️ Resumed: **${titleOf(session.current)}**` : "I couldn't resume right now."
       );
     }
 
     if (command === "skip") {
       if (!session.current) return respond(message, "Nothing is playing.");
-      const skipped = session.current.title;
+      const skipped = titleOf(session.current);
       session.stopCurrent();
       return respond(
         message,
@@ -927,12 +1013,12 @@ client.on("messageCreate", async (message) => {
       if (!session.current && !session.queue.length) return respond(message, "📭 The queue is empty.");
 
       const lines = [];
-      if (session.current) lines.push(`🎵 **Now playing:** ${session.current.title}`);
+      if (session.current) lines.push(`🎵 **Now playing:** ${titleOf(session.current)}`);
       if (session.queue.length) {
         lines.push("", `📋 **Up next (${session.queue.length}):**`);
         session.queue
           .slice(0, 15)
-          .forEach((track, index) => lines.push(`${index + 1}. ${track.title}`));
+          .forEach((track, index) => lines.push(`${index + 1}. ${titleOf(track)}`));
         if (session.queue.length > 15) lines.push("", `…and ${session.queue.length - 15} more.`);
       }
       return respond(message, lines.join("\n"));
@@ -986,24 +1072,36 @@ client.on("messageCreate", async (message) => {
       const room = requireSameRoom(message, session);
       if (room.error) return respond(message, room.error);
 
-      const status = await respond(message, "🔎 Looking that up…").catch(() => null);
-      const setStatus = (text) => (status ? status.edit(String(text).slice(0, 1900)).catch(() => {}) : respond(message, text));
+      // Reply, join and look up overlap: on a 0.25 vCPU sandbox each of those
+      // waits is a second or two, and doing them in series is most of the delay
+      // between "!play" and the first audio.
+      const statusPromise = respond(message, "🔎 Looking that up…").catch(() => null);
+      const setStatus = async (text) => {
+        const status = await statusPromise;
+        if (!status) return respond(message, text);
+        return status.edit(String(text).slice(0, 1900)).catch(() => {});
+      };
 
       try {
-        await session.connect(room.channel, message.guild);
+        let joinError = null;
+        const joined = session.connect(room.channel, message.guild).catch((error) => {
+          joinError = error;
+        });
 
         let tracks = [];
-        let note = "";
 
         if (isPlaylistUrl(query)) {
-          note = "📋 Reading the playlist…";
-          await setStatus(note);
+          await setStatus("📋 Reading the playlist…");
           tracks = await getPlaylist(query);
           if (!tracks.length) return await setStatus("❌ I couldn't find any songs in that playlist.");
         } else if (isYouTubeUrl(query)) {
-          const track = await getVideoInfo(query);
-          if (!track) return await setStatus("❌ I couldn't read that YouTube link.");
-          tracks = [track];
+          // yt-dlp names the track as it streams it, so a bare link no longer
+          // needs a separate info request before the audio can start.
+          const link = canPrintMeta
+            ? { id: "", title: "", url: query, duration: null, unnamed: true }
+            : await getVideoInfo(query);
+          if (!link) return await setStatus("❌ I couldn't read that YouTube link.");
+          tracks = [link];
         } else if (isUrl(query)) {
           return await setStatus(
             `❌ Only YouTube links work here.\n\nUse \`${PREFIX}help\` to see what this bot does.`
@@ -1014,6 +1112,11 @@ client.on("messageCreate", async (message) => {
           tracks = [track];
         }
 
+        // The voice socket has been opening during the lookup; have it settled
+        // before anything is queued onto it.
+        await joined;
+        if (joinError) throw joinError;
+
         const wasPlaying = Boolean(session.current);
         let added = 0;
         for (const track of tracks) {
@@ -1023,19 +1126,32 @@ client.on("messageCreate", async (message) => {
 
         if (!added) return await setStatus(`❌ The queue is full (${MAX_QUEUE} songs).`);
 
-        if (added === 1) {
-          await setStatus(
-            wasPlaying ? `➕ Queued: **${tracks[0].title}**` : `🎵 Now playing: **${tracks[0].title}**`
-          );
-        } else {
-          await setStatus(
-            `✅ Added **${added}** songs — starting with **${tracks[0].title}**` +
-              (added < tracks.length ? ` (${tracks.length - added} skipped, queue is full)` : "")
-          );
+        // A link with no title yet can only be named by the stream, so that one
+        // case waits for playback to start; otherwise answer as soon as the
+        // track is queued and let the audio catch up.
+        let started = null;
+        let attempted = false;
+        if (!session.current && !session.starting) {
+          attempted = true;
+          if (tracks[0].unnamed) started = await session.playNext();
+          else session.playNext().catch(() => {});
         }
 
-        if (!session.current && !session.starting) {
-          await session.playNext();
+        if (tracks[0].unnamed && !started) {
+          if (attempted) {
+            return await setStatus(`❌ ${explainYouTubeError(session.lastError || "I couldn't start that track.")}`);
+          }
+          return await setStatus("➕ Queued — I'll name it when it starts.");
+        }
+
+        const name = titleOf(started || tracks[0]);
+        if (added === 1) {
+          await setStatus(wasPlaying ? `➕ Queued: **${name}**` : `🎵 Now playing: **${name}**`);
+        } else {
+          await setStatus(
+            `✅ Added **${added}** songs — starting with **${name}**` +
+              (added < tracks.length ? ` (${tracks.length - added} skipped, queue is full)` : "")
+          );
         }
       } catch (error) {
         logError(`play failed in guild ${message.guild.id}:`, error.message);
@@ -1070,6 +1186,7 @@ async function main() {
   }
 
   cookiesReady = writeCookieFile();
+  sweepMetaFiles();
 
   if (!YTDLP) {
     logError("yt-dlp was not found. Run `npm run setup-yt-dlp`, or set YTDLP_PATH.");
@@ -1077,6 +1194,10 @@ async function main() {
     const version = await run(YTDLP, ["--version"], 30000)
       .then((result) => (result.code === 0 ? result.stdout.trim() : ""))
       .catch(() => "");
+    // Only downgrade on a version that reads as old; an empty probe keeps the
+    // fast path, since every build this repo installs understands the flag.
+    canPrintMeta = !version || supportsMetaPrint(version);
+    if (!canPrintMeta) log("yt-dlp is too old to report the track while streaming it, using a separate lookup");
     ytFlags = await detectYtDlpFlags();
     log(`yt-dlp ${version || "unknown version"} ready (flags: ${ytFlags.length ? ytFlags.join(" ") : "none"})`);
     if (PLAYER_CLIENT) log(`yt-dlp player client: ${PLAYER_CLIENT}`);
