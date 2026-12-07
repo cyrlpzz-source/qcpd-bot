@@ -103,11 +103,38 @@ answers with the sign-in demand, the bot retries `tv_simul`, then
 `tv_embedded`, then `mweb_safari` — the only clients that still serve WebM/Opus
 in yt-dlp 2026.12, so passthrough survives — and keeps whichever one played. The
 log shows it as
-`youtube blocked the default player client, trying tv_simul`. This is a gamble
-on how YouTube has classified the IP; when every client refuses, the log says
-`every Opus-capable player client was blocked … cookies needed` and cookies are
-the only fix. Set `YTDLP_PLAYER_CLIENT` to pin one client yourself, which also
-stops the automatic retries.
+`youtube blocked the default player client, trying tv_simul`. Set
+`YTDLP_PLAYER_CLIENT` to pin one client yourself, which also stops the automatic
+retries.
+
+When every one of them refuses *with cookies loaded*, the demand is coming from
+the server's IP address rather than the account, and no client choice fixes it.
+The log distinguishes the two cases:
+
+```
+[bot] every Opus-capable player client was blocked (…) even with cookies — YouTube is challenging this server's IP
+[bot] every Opus-capable player client was blocked (…) — cookies needed
+```
+
+Datacenter ranges are usually in the first state. The options are a different
+outbound IP — a home connection, another host, another region on the same host —
+or a residential proxy.
+
+**C. Find out which clients the host's IP can use.** Set `YTDLP_PROBE=1` and
+redeploy. The probe asks YouTube for one audio format per player client from
+inside the container and prints the outcome next to the server's egress IP:
+
+```
+[bot] probe: egress IP 203.0.113.9
+[bot] probe: tv_simul      blocked: bot check
+[bot] probe: web_safari    answers, needs ffmpeg (96 mp4 mp4a.40.2)
+[bot] probe: mweb_safari   answers, Opus passthrough (251 webm opus)
+```
+
+`answers, Opus passthrough` means playback works as-is. `answers, needs ffmpeg`
+means put that client in `YTDLP_PLAYER_CLIENT` and the bot plays it through the
+transcoding path instead, which costs CPU. Expect about 5 MB of traffic, once;
+remove the variable when done.
 
 Never commit a cookie file. It holds a live Google session.
 
@@ -134,6 +161,7 @@ All optional; defaults are in `.env.example`.
 | `YOUTUBE_COOKIES`, `YOUTUBE_COOKIES_n` | — | Cookie text via environment |
 | `YOUTUBE_COOKIES_B64`, `YOUTUBE_COOKIES_B64_n` | — | Base64 cookies, for panels that store one line per value |
 | `YTDLP_PLAYER_CLIENT` | — | Pin a YouTube player client, e.g. `tv_simul` (disables the automatic retries) |
+| `YTDLP_PROBE` | — | `1` (or a video URL) to log which player clients the host's IP can reach |
 | `MAX_QUEUE` | `200` | Queue cap per server |
 | `EMPTY_CHANNEL_LEAVE_MIN` | `2` | Leave after this many minutes with no listeners (`0` disables) |
 | `IDLE_LEAVE_MIN` | `5` | Leave after this many minutes with nothing queued (`0` disables) |

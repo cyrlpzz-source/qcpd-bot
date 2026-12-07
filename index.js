@@ -367,6 +367,75 @@ function baseArgs(extra = []) {
   return args;
 }
 
+/* =========================================================
+   PLAYER CLIENT PROBE
+========================================================= */
+
+// Whether YouTube trusts this host's IP is a property of the network, not of
+// the code, and a panel offers no shell to test it from. The probe asks each
+// client for one audio format and reports what came back, so the answer ends
+// up in the deploy log. Costs roughly a page per client, once, on request.
+const PROBE_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+const PROBE_CLIENTS = [
+  "default",
+  "web",
+  "web_safari",
+  "web_embedded",
+  "mweb",
+  "mweb_safari",
+  "tv",
+  "tv_simul",
+  "tv_embedded",
+  "android",
+  "android_vr",
+  "ios",
+];
+
+async function probePlayerClients() {
+  const setting = (process.env.YTDLP_PROBE || "").trim();
+  if (!setting) return;
+  if (!YTDLP) {
+    logError("probe: yt-dlp missing, nothing to probe");
+    return;
+  }
+  const target = /^https?:\/\//.test(setting) ? setting : PROBE_URL;
+  const egress = await fetch("https://api.ipify.org")
+    .then((response) => response.text())
+    .catch(() => "unknown");
+  log(`probe: egress IP ${egress}`);
+  for (const client of PROBE_CLIENTS) {
+    const args = [
+      "--no-warnings",
+      "--no-progress",
+      "--no-playlist",
+      "-f",
+      // Muxed-only clients still carry usable audio once ffmpeg splits it out,
+      // so an empty audio-only request is not the same as a client that failed.
+      "bestaudio/best",
+      "--print",
+      "%(format_id)s %(ext)s %(acodec)s",
+      ...ytFlags,
+    ];
+    if (client !== "default") args.push("--extractor-args", `youtube:player_client=${client}`);
+    if (cookiesReady) args.push("--cookies", COOKIE_FILE);
+    const outcome = await run(YTDLP, args.concat(["--", target]), 25000).then(
+      ({ code, stdout, stderr }) => {
+        const lastLine = (text) => text.trim().split("\n").filter(Boolean).pop() || "";
+        if (code === 0) {
+          const line = lastLine(stdout);
+          return /opus/i.test(line) ? `answers, Opus passthrough (${line})` : `answers, needs ffmpeg (${line})`;
+        }
+        if (/sign in to confirm/i.test(stderr)) return "blocked: bot check";
+        if (/no video formats|Requested format is not available/i.test(stderr)) return "no audio format offered";
+        return `failed: ${(lastLine(stderr) || `exit ${code}`).slice(0, 120)}`;
+      },
+      () => "timed out",
+    );
+    log(`probe: ${client.padEnd(12)} ${outcome}`);
+  }
+  log("probe: put the first client that answers into YTDLP_PLAYER_CLIENT");
+}
+
 async function ytJson(args, target) {
   const { code, stdout, stderr } = await run(YTDLP, baseArgs(args).concat(["--", target]), INFO_TIMEOUT_MS);
   if (code !== 0) throw new Error(stderr.trim().split("\n").slice(-2).join(" ") || `yt-dlp exited with ${code}`);
@@ -1308,6 +1377,7 @@ async function main() {
 
   loadStickies();
   await client.login(BOT_TOKEN);
+  probePlayerClients().catch((error) => logError("probe failed:", error.message));
 }
 
 let shuttingDown = false;
