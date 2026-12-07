@@ -243,10 +243,17 @@ let cookiesReady = false;
    YOUTUBE LOOKUPS
 ========================================================= */
 
-// Escape hatch for hosts whose IP YouTube has flagged: a different player
-// client sometimes answers where the default one demands a sign-in.
-// Only tv_simul and mweb_safari still served WebM/Opus when this was written.
+// Escape hatch for hosts whose IP YouTube has flagged: pin one player client
+// instead of letting the bot work out which one answers.
 const PLAYER_CLIENT = (process.env.YTDLP_PLAYER_CLIENT || "").trim();
+
+// The bot check is per client as well as per IP, so when the default client
+// demands a sign-in these sometimes answer. Checked against yt-dlp 2026.12.06:
+// these three are the only clients that still list WebM/Opus, so they are the
+// only ones passthrough can use. The first that plays is kept for the rest of
+// the process, so the failed attempts are paid once.
+const CLIENT_FALLBACKS = ["tv_simul", "tv_embedded", "mweb_safari"];
+let activeClient = PLAYER_CLIENT;
 
 // The stream command can name the track it is downloading, which saves a
 // second yt-dlp run (several seconds and a whole YouTube page) per link.
@@ -296,7 +303,7 @@ function sweepMetaFiles() {
 
 function baseArgs(extra = []) {
   const args = ["--no-warnings", "--no-progress", ...extra, ...ytFlags];
-  if (PLAYER_CLIENT) args.push("--extractor-args", `youtube:player_client=${PLAYER_CLIENT}`);
+  if (activeClient) args.push("--extractor-args", `youtube:player_client=${activeClient}`);
   if (cookiesReady) args.push("--cookies", COOKIE_FILE);
   return args;
 }
@@ -469,7 +476,7 @@ function startAudioStream(url, attempt) {
       STREAM_TIMEOUT_MS
     );
 
-    const summary = (label) => fail(new Error(`${label}${tail(stderr)}`));
+    const summary = (label) => fail(streamError(label, stderr));
 
     yt.stderr.on("data", (chunk) => {
       if (stderr.length < 32 * 1024) stderr += chunk.toString("utf8");
@@ -515,7 +522,34 @@ function tail(text) {
   return last ? `: ${last.slice(0, 240)}` : "";
 }
 
+// yt-dlp's own words decide what the caller may still do about the failure.
+function streamError(label, stderr) {
+  const error = new Error(`${label}${tail(stderr)}`);
+  if (/sign in to confirm you.?re not a bot|not a bot/i.test(stderr)) error.botCheck = true;
+  if (/Requested format is not available/i.test(stderr)) error.retryNextFormat = true;
+  return error;
+}
+
 async function openTrackStream(url) {
+  while (true) {
+    try {
+      return await openTrackFormats(url);
+    } catch (error) {
+      if (!error.botCheck || PLAYER_CLIENT) throw error;
+      // With activeClient still "" indexOf gives -1, so the whole list is ahead.
+      const remaining = CLIENT_FALLBACKS.slice(CLIENT_FALLBACKS.indexOf(activeClient) + 1);
+      if (!remaining.length) {
+        log(`every Opus-capable player client was blocked (${["default", ...CLIENT_FALLBACKS].join(", ")}) — cookies needed`);
+        throw error;
+      }
+      const blocked = activeClient || "the default player client";
+      activeClient = remaining[0];
+      log(`youtube blocked ${blocked}, trying ${activeClient}`);
+    }
+  }
+}
+
+async function openTrackFormats(url) {
   let lastError = null;
   for (const attempt of SOURCE_ATTEMPTS) {
     if (attempt.transcode && !CAN_TRANSCODE) continue;

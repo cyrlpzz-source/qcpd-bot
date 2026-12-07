@@ -91,11 +91,16 @@ into `YOUTUBE_COOKIES_B64_1`, `YOUTUBE_COOKIES_B64_2` ... in order. FadeHost
 stores one `KEY=value` per line, so the raw file cannot be pasted as text —
 that is why this route is base64.
 
-**B. Try a different YouTube player client.** Set `YTDLP_PLAYER_CLIENT` to
-`tv_simul` or `mweb_safari` and restart. Some clients answer where the default
-one is blocked, and those two still serve WebM/Opus, so passthrough survives.
-This is a gamble on how YouTube has classified the IP; cookies are the durable
-fix.
+**B. Let the bot switch YouTube player clients.** When the default client
+answers with the sign-in demand, the bot retries `tv_simul`, then
+`tv_embedded`, then `mweb_safari` — the only clients that still serve WebM/Opus
+in yt-dlp 2026.12, so passthrough survives — and keeps whichever one played. The
+log shows it as
+`youtube blocked the default player client, trying tv_simul`. This is a gamble
+on how YouTube has classified the IP; when every client refuses, the log says
+`every Opus-capable player client was blocked … cookies needed` and cookies are
+the only fix. Set `YTDLP_PLAYER_CLIENT` to pin one client yourself, which also
+stops the automatic retries.
 
 Never commit a cookie file. It holds a live Google session.
 
@@ -121,7 +126,7 @@ All optional; defaults are in `.env.example`.
 | `YOUTUBE_COOKIES_FILE` | — | Netscape cookie file to use |
 | `YOUTUBE_COOKIES`, `YOUTUBE_COOKIES_n` | — | Cookie text via environment |
 | `YOUTUBE_COOKIES_B64`, `YOUTUBE_COOKIES_B64_n` | — | Base64 cookies, for panels that store one line per value |
-| `YTDLP_PLAYER_CLIENT` | — | Force a YouTube player client, e.g. `tv_simul` |
+| `YTDLP_PLAYER_CLIENT` | — | Pin a YouTube player client, e.g. `tv_simul` (disables the automatic retries) |
 | `MAX_QUEUE` | `200` | Queue cap per server |
 | `EMPTY_CHANNEL_LEAVE_MIN` | `2` | Leave after this many minutes with no listeners (`0` disables) |
 | `IDLE_LEAVE_MIN` | `5` | Leave after this many minutes with nothing queued (`0` disables) |
