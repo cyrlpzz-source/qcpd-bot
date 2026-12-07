@@ -82,8 +82,15 @@ your main one — Google can flag an account used this way.
 2. Export with a "Get cookies.txt LOCALLY" style extension, Netscape format.
 3. Panel → your bot → **Files** tab → upload it as `cookies.txt` (the tab only
    shows `/data`).
-4. **Settings → Environment variables** → add
-   `YOUTUBE_COOKIES_FILE=/data/cookies.txt` → Save. The app restarts itself.
+4. Optional, only if you name it something else: **Settings → Environment
+   variables** → `YOUTUBE_COOKIES_FILE=/data/cookies.txt` → Save.
+
+The boot log confirms which file it took, e.g.
+`cookies: loaded 56 cookies from /data/cookies.txt`. It searches `cookies.txt`
+in the data directory and in the app folder, so a missing or mistyped
+environment variable no longer loses the cookies. If it still says
+`none configured`, the next line lists what is actually in the data directory,
+which shows where the panel put the upload.
 
 If the Files tab will not take the upload, encode it instead: run
 `node split-cookies.js cookies.txt`, then paste the `cookies_b64_N.txt` files
@@ -123,7 +130,7 @@ All optional; defaults are in `.env.example`.
 | `YTDLP_PATH` | `./bin/yt-dlp`, then on `PATH` | Downloader binary |
 | `FFMPEG_PATH` | `ffmpeg` on `PATH`, then `ffmpeg-static` | Encoder for the fallback path |
 | `DATA_DIR` | `/data`, then temp, then repo | Writable directory |
-| `YOUTUBE_COOKIES_FILE` | — | Netscape cookie file to use |
+| `YOUTUBE_COOKIES_FILE` | `cookies.txt` in the data or app dir | Netscape cookie file to use |
 | `YOUTUBE_COOKIES`, `YOUTUBE_COOKIES_n` | — | Cookie text via environment |
 | `YOUTUBE_COOKIES_B64`, `YOUTUBE_COOKIES_B64_n` | — | Base64 cookies, for panels that store one line per value |
 | `YTDLP_PLAYER_CLIENT` | — | Pin a YouTube player client, e.g. `tv_simul` (disables the automatic retries) |

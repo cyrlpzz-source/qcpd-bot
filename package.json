@@ -1,6 +1,6 @@
 {
   "name": "qcpd-music",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "QCPD Discord music bot",
   "main": "index.js",
   "scripts": {

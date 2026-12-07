@@ -55,6 +55,16 @@ const DATA_DIR =
 const COOKIE_FILE = path.join(DATA_DIR, "youtube-cookies.txt");
 const STICKY_FILE = process.env.STICKY_PATH || path.join(DATA_DIR, "stickies.json");
 
+// Deploy logs need something that identifies the build, or a stale container
+// and a new one with broken cookies look identical.
+const APP_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8")).version || "unknown";
+  } catch {
+    return "unknown";
+  }
+})();
+
 const BOT_TOKEN = process.env.TOKEN || process.env.DISCORD_TOKEN || "";
 const PREFIX = (process.env.PREFIX || "!").slice(0, 3);
 
@@ -212,19 +222,68 @@ function collectEnvParts(prefix) {
   return (process.env[prefix] || "").trim();
 }
 
-function writeCookieFile() {
-  const fromFile = process.env.YOUTUBE_COOKIES_FILE;
+// A panel upload can land in the data dir or the app checkout, and one mistyped
+// character in the environment table hides the whole file, so the usual names
+// are tried before the variable alone decides whether cookies exist.
+function findCookieFile() {
+  const configured = (process.env.YOUTUBE_COOKIES_FILE || "").trim();
+  const candidates = [
+    configured,
+    path.join(DATA_DIR, "cookies.txt"),
+    path.join(DATA_DIR, "youtube-cookies.txt"),
+    path.join(__dirname, "cookies.txt"),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch { /* not there */ }
+  }
+  if (configured) logError(`cookies: ${configured} was set but is not a file here`);
+  return "";
+}
+
+// Row count and a signed-in marker, so the log says whether the upload is the
+// cookie file that was intended rather than an older or signed-out export.
+function describeCookieFile(file) {
+  let text = "";
   try {
-    if (fromFile && fs.existsSync(fromFile)) {
-      fs.copyFileSync(fromFile, COOKIE_FILE);
-      fs.chmodSync(COOKIE_FILE, 0o600);
-      log("cookies: loaded from", fromFile);
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return "unreadable";
+  }
+  const rows = text.split("\n").filter((line) => line && (!line.startsWith("#") || line.startsWith("#HttpOnly_")));
+  const signedIn = /\t(LOGIN_INFO|__Secure-1PSID|__Secure-3PSID)\t/.test(text);
+  return `${rows.length} ${rows.length === 1 ? "cookie" : "cookies"}${signedIn ? "" : ", no sign-in cookie found"}`;
+}
+
+// Where the file manager actually put the upload is the one question a log can
+// answer for us; names only, never contents.
+function listDataDir() {
+  try {
+    const names = fs.readdirSync(DATA_DIR).filter((name) => !name.startsWith(".yt-meta-"));
+    if (!names.length) return;
+    const shown = names.slice(0, 15).join(", ");
+    log(`cookies: files in ${DATA_DIR}: ${shown}${names.length > 15 ? ` (+${names.length - 15} more)` : ""}`);
+  } catch { /* unreadable directory */ }
+}
+
+function writeCookieFile() {
+  const fromFile = findCookieFile();
+  try {
+    if (fromFile) {
+      if (path.resolve(fromFile) !== path.resolve(COOKIE_FILE)) {
+        fs.copyFileSync(fromFile, COOKIE_FILE);
+        fs.chmodSync(COOKIE_FILE, 0o600);
+      }
+      log(`cookies: loaded ${describeCookieFile(fromFile)} from ${fromFile}`);
       return true;
     }
 
     const raw = readCookieEnv();
     if (!raw) {
       log("cookies: none configured, running anonymously");
+      listDataDir();
       return false;
     }
 
@@ -539,7 +598,11 @@ async function openTrackStream(url) {
       // With activeClient still "" indexOf gives -1, so the whole list is ahead.
       const remaining = CLIENT_FALLBACKS.slice(CLIENT_FALLBACKS.indexOf(activeClient) + 1);
       if (!remaining.length) {
-        log(`every Opus-capable player client was blocked (${["default", ...CLIENT_FALLBACKS].join(", ")}) — cookies needed`);
+        log(
+          `every Opus-capable player client was blocked (${["default", ...CLIENT_FALLBACKS].join(", ")})${
+            cookiesReady ? " even with cookies — YouTube is challenging this server's IP" : " — cookies needed"
+          }`,
+        );
         throw error;
       }
       const blocked = activeClient || "the default player client";
@@ -907,6 +970,9 @@ function respond(message, text) {
 function explainYouTubeError(error) {
   const text = String(error && error.message ? error.message : error);
   if (/sign in to confirm you.?re not a bot|not a bot|cookies/i.test(text)) {
+    if (cookiesReady) {
+      return "YouTube is running a human check on this server even with cookies loaded. Try again in a minute — if it keeps happening the host IP needs changing.";
+    }
     return "YouTube wants to verify this server isn't a bot. Add account cookies with `YOUTUBE_COOKIES` or `YOUTUBE_COOKIES_FILE`.";
   }
   if (/private video|members-only|age.?restrict/i.test(text)) {
@@ -1203,7 +1269,7 @@ client.on("messageCreate", async (message) => {
 ========================================================= */
 
 function reportEnvironment() {
-  log(`node ${process.versions.node} | platform ${process.platform}/${process.arch} | data dir ${DATA_DIR}`);
+  log(`build ${APP_VERSION} | node ${process.versions.node} | platform ${process.platform}/${process.arch} | data dir ${DATA_DIR}`);
   try {
     log(require("@discordjs/voice").generateDependencyReport());
   } catch (error) {
