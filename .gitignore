@@ -1,2 +1,10 @@
 node_modules/
 .env
+bin/
+stickies.json
+stickies.json.tmp
+cookies.txt
+cookies_*.txt
+youtube-cookies.txt
+npm-debug.log*
+.DS_Store

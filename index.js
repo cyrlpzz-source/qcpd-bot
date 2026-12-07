@@ -1,3125 +1,1109 @@
-console.log('BUILD CHECK 1');
-console.log(require('@discordjs/voice').generateDependencyReport());
+"use strict";
+
 require("dotenv").config();
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
-const { spawn } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 
 const {
-    Client,
-    GatewayIntentBits,
-    ActivityType
+  Client,
+  GatewayIntentBits,
+  ActivityType,
+  PermissionsBitField,
 } = require("discord.js");
 
 const {
-    joinVoiceChannel,
-    createAudioPlayer,
-    createAudioResource,
-    AudioPlayerStatus,
-    VoiceConnectionStatus,
-    StreamType,
-    entersState
+  joinVoiceChannel,
+  createAudioPlayer,
+  createAudioResource,
+  AudioPlayerStatus,
+  VoiceConnectionStatus,
+  StreamType,
+  entersState,
 } = require("@discordjs/voice");
-
-const YTDlpWrap = require("yt-dlp-wrap").default;
-const ffmpegPath = require("ffmpeg-static");
-
-
-/* =========================================================
-   OPUS CHECK
-========================================================= */
-
-let opusAvailable = false;
-
-try {
-
-    const opus =
-        require("@discordjs/opus");
-
-    const testEncoder =
-        new opus.OpusEncoder(
-            48000,
-            2
-        );
-
-    console.log(
-        "✅ @discordjs/opus loaded successfully."
-    );
-
-    opusAvailable = true;
-
-} catch (error) {
-
-    console.error(
-        "❌ @discordjs/opus failed to load:",
-        error.message
-    );
-}
-
-
-if (!opusAvailable) {
-
-    console.error(
-        "❌ Opus encoder is unavailable."
-    );
-
-    console.error(
-        "Install @discordjs/opus before starting the bot."
-    );
-
-    process.exit(1);
-}
-
 
 /* =========================================================
    CONFIG
+   FadeHost runs the bot as a non-root user on a read-only
+   filesystem; /data is the only directory that survives a
+   redeploy, so every file the bot writes goes there.
 ========================================================= */
 
-const PREFIX = "!";
-
-const ytDlpPath =
-    process.env.YTDLP_PATH || "yt-dlp";
-
-const cookiesPath =
-    path.join(
-        "/tmp",
-        "youtube-cookies.txt"
-    );
-
-
-/* =========================================================
-   TOKEN CHECK
-========================================================= */
-
-if (!process.env.TOKEN) {
-
-    console.error(
-        "ERROR: TOKEN is missing."
-    );
-
-    process.exit(1);
+function intEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number.parseInt(raw, 10);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
+function isWritableDir(dir) {
+  if (!dir) return false;
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+const DATA_DIR =
+  [process.env.DATA_DIR, "/data", os.tmpdir(), __dirname].find(isWritableDir) ||
+  os.tmpdir();
+
+const COOKIE_FILE = path.join(DATA_DIR, "youtube-cookies.txt");
+const STICKY_FILE = process.env.STICKY_PATH || path.join(DATA_DIR, "stickies.json");
+
+const BOT_TOKEN = process.env.TOKEN || process.env.DISCORD_TOKEN || "";
+const PREFIX = (process.env.PREFIX || "!").slice(0, 3);
+
+const MAX_QUEUE = intEnv("MAX_QUEUE", 200);
+const STREAM_TIMEOUT_MS = intEnv("STREAM_TIMEOUT_MS", 30000);
+const INFO_TIMEOUT_MS = intEnv("INFO_TIMEOUT_MS", 45000);
+const EMPTY_CHANNEL_LEAVE_MS = intEnv("EMPTY_CHANNEL_LEAVE_MIN", 2) * 60000;
+const IDLE_LEAVE_MS = intEnv("IDLE_LEAVE_MIN", 5) * 60000;
+
+const log = (...args) => console.log("[bot]", ...args);
+const logError = (...args) => console.error("[bot]", ...args);
 
 /* =========================================================
-   DISCORD CLIENT
+   TOOLING DETECTION
+   The bot downloads its own yt-dlp at install time
+   (scripts/setup-yt-dlp.js) because bot hosting sandboxes
+   have no package manager. ffmpeg is optional: it is only
+   needed for streams without an Opus track.
 ========================================================= */
 
-const client = new Client({
+function which(bin) {
+  const probe = spawnSync(process.platform === "win32" ? "where" : "which", [bin], {
+    encoding: "utf8",
+  });
+  return probe.status === 0 ? probe.stdout.trim().split(/\r?\n/)[0] : null;
+}
 
-    intents: [
+function resolveBinary(explicit, packaged, onPath) {
+  return [explicit, packaged, onPath].find((candidate) => candidate && fs.existsSync(candidate)) || null;
+}
 
-        GatewayIntentBits.Guilds,
+const YTDLP = resolveBinary(
+  process.env.YTDLP_PATH,
+  path.join(__dirname, "bin", process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp"),
+  which("yt-dlp")
+);
 
-        GatewayIntentBits.GuildMessages,
+function optionalRequire(id) {
+  try {
+    return require(id);
+  } catch {
+    return null;
+  }
+}
 
-        GatewayIntentBits.MessageContent,
+const FFMPEG = resolveBinary(process.env.FFMPEG_PATH, which("ffmpeg"), optionalRequire("ffmpeg-static"));
 
-        GatewayIntentBits.GuildVoiceStates
-    ]
-});
+const HAS_OPUS_ENCODER = Boolean(
+  optionalRequire("@discordjs/opus") || optionalRequire("opusscript")
+);
 
+const CAN_TRANSCODE = Boolean(FFMPEG && HAS_OPUS_ENCODER);
+
+function run(binary, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`${path.basename(binary)} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk) => {
+      stdout = stdout.slice(0, 12 * 1024 * 1024) + chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < 64 * 1024) stderr += chunk.toString("utf8");
+    });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+// yt-dlp caches the YouTube player JS it needs to sign requests under
+// ~/.cache, which does not exist on a read-only container, and it needs a JS
+// runtime to solve the current signature challenge. Both are probed rather
+// than assumed, so an older yt-dlp that rejects a flag is still usable.
+const CACHE_DIR = path.join(DATA_DIR, "yt-dlp-cache");
+
+try {
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
+} catch {
+  /* yt-dlp falls back to its own default */
+}
+
+async function detectYtDlpFlags() {
+  // Each group lists alternatives, best first; the first one this yt-dlp
+  // accepts is kept so later probes build on a known-good set.
+  const groups = [
+    [["--cache-dir", CACHE_DIR]],
+    [
+      ["--js-runtimes", `node:${process.execPath}`, "--remote-components", "ejs:github"],
+      ["--js-runtimes", "node"],
+    ],
+  ];
+
+  const accepted = [];
+  for (const alternatives of groups) {
+    for (const group of alternatives) {
+      const flags = [...accepted, ...group];
+      let acceptedGroup = false;
+      try {
+        acceptedGroup = (await run(YTDLP, [...flags, "--version"], 30000)).code === 0;
+      } catch (error) {
+        logError("yt-dlp flag probe failed:", error.message);
+      }
+      if (acceptedGroup) {
+        accepted.push(...group);
+        break;
+      }
+    }
+  }
+  return accepted;
+}
+
+let ytFlags = [];
 
 /* =========================================================
-   YT-DLP
+   YOUTUBE COOKIES
 ========================================================= */
 
-let ytDlp = null;
+function readCookieEnv() {
+  const chunks = Object.keys(process.env)
+    .filter((key) => /^YOUTUBE_COOKIES_\d+$/.test(key))
+    .sort((a, b) => Number(a.split("_").pop()) - Number(b.split("_").pop()))
+    .map((key) => process.env[key] || "");
 
+  if (chunks.some(Boolean)) return chunks.join("");
+  return process.env.YOUTUBE_COOKIES || "";
+}
 
-/* =========================================================
-   PER-SERVER MUSIC
-========================================================= */
-
-const guildMusic = new Map();
-
-
-function getGuildMusic(guildId) {
-
-    if (!guildMusic.has(guildId)) {
-
-        const player =
-            createAudioPlayer();
-
-        const music = {
-
-            player: player,
-
-            connection: null,
-
-            currentProcess: null,
-
-            playbackId: 0,
-
-            queue: [],
-
-            currentTrack: null,
-
-            isPlaying: false
-        };
-
-
-        /* =================================================
-           PLAYER PLAYING
-        ================================================= */
-
-        player.on(
-            AudioPlayerStatus.Playing,
-            function () {
-
-                music.isPlaying = true;
-
-                console.log(
-                    "Audio player is playing in guild " +
-                    guildId
-                );
-            }
-        );
-
-
-        /* =================================================
-           PLAYER IDLE
-        ================================================= */
-
-        player.on(
-            AudioPlayerStatus.Idle,
-            async function () {
-
-                music.isPlaying = false;
-
-                console.log(
-                    "Audio player is idle in guild " +
-                    guildId
-                );
-
-                music.currentProcess = null;
-
-                if (
-                    music.queue.length > 0
-                ) {
-
-                    await playNext(
-                        guildId
-                    );
-
-                } else {
-
-                    music.currentTrack =
-                        null;
-                }
-            }
-        );
-
-
-        /* =================================================
-           PLAYER ERROR
-        ================================================= */
-
-        player.on(
-            "error",
-            function (error) {
-
-                console.error(
-                    "Audio player error in guild " +
-                    guildId +
-                    ":",
-                    error.message
-                );
-
-                music.isPlaying = false;
-
-                music.currentTrack = null;
-
-                music.currentProcess = null;
-
-                if (
-                    music.queue.length > 0
-                ) {
-
-                    setTimeout(
-                        function () {
-
-                            playNext(
-                                guildId
-                            ).catch(
-                                function (nextError) {
-
-                                    console.error(
-                                        "Next track error:",
-                                        nextError.message
-                                    );
-                                }
-                            );
-
-                        },
-                        500
-                    );
-                }
-            }
-        );
-
-
-        guildMusic.set(
-            guildId,
-            music
-        );
+function writeCookieFile() {
+  const fromFile = process.env.YOUTUBE_COOKIES_FILE;
+  try {
+    if (fromFile && fs.existsSync(fromFile)) {
+      fs.copyFileSync(fromFile, COOKIE_FILE);
+      fs.chmodSync(COOKIE_FILE, 0o600);
+      log("cookies: loaded from", fromFile);
+      return true;
     }
 
-    return guildMusic.get(
-        guildId
-    );
+    const raw = readCookieEnv();
+    if (!raw) {
+      log("cookies: none configured, running anonymously");
+      return false;
+    }
+
+    fs.writeFileSync(COOKIE_FILE, raw, { encoding: "utf8", mode: 0o600 });
+    log(`cookies: wrote ${raw.length} bytes to ${COOKIE_FILE}`);
+    return true;
+  } catch (error) {
+    logError("cookies: could not prepare cookie file:", error.message);
+    return false;
+  }
 }
 
+let cookiesReady = false;
+
+/* =========================================================
+   YOUTUBE LOOKUPS
+========================================================= */
+
+function baseArgs(extra = []) {
+  const args = ["--no-warnings", "--no-progress", ...extra, ...ytFlags];
+  if (cookiesReady) args.push("--cookies", COOKIE_FILE);
+  return args;
+}
+
+async function ytJson(args, target) {
+  const { code, stdout, stderr } = await run(YTDLP, baseArgs(args).concat(["--", target]), INFO_TIMEOUT_MS);
+  if (code !== 0) throw new Error(stderr.trim().split("\n").slice(-2).join(" ") || `yt-dlp exited with ${code}`);
+  return JSON.parse(stdout);
+}
+
+async function searchYouTube(query) {
+  const data = await ytJson(["--flat-playlist", "-J"], `ytsearch1:${query}`);
+  const entry = data && Array.isArray(data.entries) ? data.entries[0] : null;
+  if (!entry || !entry.id) return null;
+  return toTrack(entry);
+}
+
+async function getVideoInfo(url) {
+  const info = await ytJson(["--no-playlist", "-J"], url);
+  if (!info || info._type === "playlist" || !info.id) return null;
+  return toTrack(info, info.webpage_url || url);
+}
+
+async function getPlaylist(url) {
+  const data = await ytJson(["--flat-playlist", "-J"], url);
+  if (!data || !Array.isArray(data.entries)) return [];
+  return data.entries
+    .filter((entry) => entry && entry.id)
+    .slice(0, MAX_QUEUE)
+    .map(toTrack);
+}
+
+function toTrack(entry, url) {
+  return {
+    id: entry.id,
+    title: entry.title || entry.fulltitle || "Unknown title",
+    url: url || `https://www.youtube.com/watch?v=${entry.id}`,
+    duration: entry.duration || null,
+  };
+}
+
+function isUrl(input) {
+  try {
+    const url = new URL(input);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function hostOf(input) {
+  try {
+    return new URL(input).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+function isYouTubeUrl(input) {
+  if (!isUrl(input)) return false;
+  const host = hostOf(input);
+  return host === "youtube.com" || host === "youtu.be" || host.endsWith(".youtube.com") || host === "music.youtube.com";
+}
+
+function isPlaylistUrl(input) {
+  if (!isYouTubeUrl(input)) return false;
+  try {
+    return new URL(input).searchParams.has("list");
+  } catch {
+    return false;
+  }
+}
+
+/* =========================================================
+   AUDIO PIPELINE
+   Preferred path is Opus passthrough:
+
+     yt-dlp -> WebM/Opus -> @discordjs/voice -> Discord
+
+   No decode, no re-encode, so a 0.25 vCPU sandbox keeps up.
+   The ffmpeg path below only runs for the rare video with no
+   Opus format, and needs a real CPU to stay realtime.
+========================================================= */
+
+const SOURCE_ATTEMPTS = [
+  {
+    format: "bestaudio[ext=webm][acodec=opus]",
+    inputType: StreamType.WebmOpus,
+    transcode: false,
+  },
+  {
+    format: "bestaudio[ext=opus][acodec=opus]",
+    inputType: StreamType.OggOpus,
+    transcode: false,
+  },
+  {
+    format: "bestaudio/best",
+    inputType: StreamType.Raw,
+    transcode: true,
+  },
+];
+
+function startAudioStream(url, attempt) {
+  return new Promise((resolve, reject) => {
+    const ytArgs = baseArgs(["--no-playlist", "-f", attempt.format, "-o", "-"]);
+    const yt = spawn(YTDLP, ytArgs.concat(["--", url]), { stdio: ["ignore", "pipe", "pipe"] });
+
+    let ffmpeg = null;
+    let audio = yt.stdout;
+    let stderr = "";
+    let settled = false;
+
+    if (attempt.transcode) {
+      ffmpeg = spawn(
+        FFMPEG,
+        ["-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"],
+        { stdio: ["pipe", "pipe", "pipe"] }
+      );
+      yt.stdout.on("error", () => {});
+      ffmpeg.stdin.on("error", () => {});
+      yt.stdout.pipe(ffmpeg.stdin);
+      audio = ffmpeg.stdout;
+    }
+
+    const kill = () => {
+      for (const child of [yt, ffmpeg]) {
+        try {
+          if (child && !child.killed) child.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }
+    };
+
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      kill();
+      reject(error);
+    };
+
+    const timer = setTimeout(
+      () => fail(new Error(`no audio data within ${Math.round(STREAM_TIMEOUT_MS / 1000)}s${tail(stderr)}`)),
+      STREAM_TIMEOUT_MS
+    );
+
+    const summary = (label) => fail(new Error(`${label}${tail(stderr)}`));
+
+    yt.stderr.on("data", (chunk) => {
+      if (stderr.length < 32 * 1024) stderr += chunk.toString("utf8");
+    });
+    if (ffmpeg) ffmpeg.stderr.on("data", (chunk) => {
+      if (stderr.length < 32 * 1024) stderr += chunk.toString("utf8");
+    });
+
+    audio.on("error", (error) => fail(error));
+    audio.on("close", () => {
+      if (!settled) summary("audio stream closed before any data");
+    });
+
+    // The first chunk is the container header, so hand it back to the
+    // stream instead of dropping it after resolving.
+    const onFirstData = (chunk) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      audio.removeListener("data", onFirstData);
+      audio.pause();
+      audio.unshift(chunk);
+      resolve({ stream: audio, inputType: attempt.inputType, kill });
+    };
+    audio.on("data", onFirstData);
+
+    yt.on("error", (error) => fail(error));
+    if (ffmpeg) ffmpeg.on("error", (error) => fail(error));
+
+    yt.on("close", (code) => {
+      if (settled || code === 0) return;
+      if (/Requested format is not available/i.test(stderr)) {
+        fail(Object.assign(new Error("format unavailable"), { retryNextFormat: true }));
+        return;
+      }
+      summary(`yt-dlp exited with code ${code}`);
+    });
+  });
+}
+
+function tail(text) {
+  const last = (text || "").trim().split("\n").filter(Boolean).slice(-1)[0];
+  return last ? `: ${last.slice(0, 240)}` : "";
+}
+
+async function openTrackStream(url) {
+  let lastError = null;
+  for (const attempt of SOURCE_ATTEMPTS) {
+    if (attempt.transcode && !CAN_TRANSCODE) continue;
+    try {
+      return await startAudioStream(url, attempt);
+    } catch (error) {
+      lastError = error;
+      if (!error.retryNextFormat) throw error;
+      log(`format ${attempt.format} unavailable, trying the next source`);
+    }
+  }
+  throw lastError || new Error("no usable audio source");
+}
+
+/* =========================================================
+   PER-GUILD PLAYBACK
+========================================================= */
+
+class MusicSession {
+  constructor(guildId) {
+    this.guildId = guildId;
+    this.player = createAudioPlayer();
+    this.connection = null;
+    this.channelId = null;
+    this.queue = [];
+    this.current = null;
+    this.process = null;
+    this.token = 0;
+    this.starting = false;
+    this.failures = 0;
+    this.pausedForEmptyRoom = false;
+    this.destroyed = false;
+    this.timers = {};
+
+    this.player.on(AudioPlayerStatus.Playing, () => {
+      this.failures = 0;
+    });
+
+    // The only place playback advances. Commands stop the player and let
+    // this event pick the next track, so nothing can double-start a stream.
+    this.player.on(AudioPlayerStatus.Idle, () => {
+      this.killProcess();
+      this.current = null;
+      this.playNext().catch((error) => logError("advance error:", error.message));
+    });
+
+    this.player.on("error", (error) => {
+      this.failures++;
+      logError(`player error in guild ${this.guildId}:`, error.message);
+    });
+  }
+
+  setTimer(name, fn, ms) {
+    clearTimeout(this.timers[name]);
+    this.timers[name] = setTimeout(() => {
+      this.timers[name] = null;
+      fn();
+    }, ms);
+  }
+
+  clearTimer(name) {
+    clearTimeout(this.timers[name]);
+    this.timers[name] = null;
+  }
+
+  clearTimers() {
+    for (const name of Object.keys(this.timers)) this.clearTimer(name);
+  }
+
+  get connectionReady() {
+    return this.connection && this.connection.state.status === VoiceConnectionStatus.Ready;
+  }
+
+  async connect(voiceChannel, guild) {
+    if (this.connectionReady && this.channelId === voiceChannel.id) return;
+
+    if (this.connection) {
+      try {
+        this.connection.destroy();
+      } catch {
+        /* ignore */
+      }
+      this.connection = null;
+    }
+
+    const connection = joinVoiceChannel({
+      channelId: voiceChannel.id,
+      guildId: guild.id,
+      adapterCreator: guild.voiceAdapterCreator,
+      selfDeaf: true,
+      selfMute: false,
+    });
+
+    this.connection = connection;
+    this.channelId = voiceChannel.id;
+    connection.subscribe(this.player);
+
+    connection.on(VoiceConnectionStatus.Disconnected, async () => {
+      if (this.destroyed) return;
+      // Discord uses Disconnected for both reconnects and being kicked/moved;
+      // only give up if it does not start re-signalling within 5s.
+      try {
+        await Promise.race([
+          entersState(connection, VoiceConnectionStatus.Signalling, 5000),
+          entersState(connection, VoiceConnectionStatus.Connecting, 5000),
+        ]);
+      } catch {
+        this.leave();
+      }
+    });
+
+    connection.on(VoiceConnectionStatus.Error, (event) => {
+      logError(`voice error in guild ${this.guildId}:`, event.error ? event.error.message : "unknown");
+    });
+
+    await entersState(connection, VoiceConnectionStatus.Ready, 25000);
+    log(`guild ${this.guildId}: joined #${voiceChannel.name}`);
+  }
+
+  enqueue(track) {
+    if (this.queue.length >= MAX_QUEUE) return false;
+    this.queue.push(track);
+    return true;
+  }
+
+  async playNext() {
+    if (this.destroyed || this.starting) return;
+
+    if (this.failures >= 4) {
+      this.queue = [];
+      this.failures = 0;
+      logError(`guild ${this.guildId}: stopped after 4 failed tracks`);
+      return;
+    }
+
+    const track = this.queue.shift();
+    if (!track) {
+      this.current = null;
+      this.scheduleIdleLeave();
+      return;
+    }
+
+    this.starting = true;
+    this.current = track;
+    const token = ++this.token;
+
+    try {
+      const audio = await openTrackStream(track.url);
+      if (token !== this.token) {
+        audio.kill();
+        return;
+      }
+      this.process = audio;
+      this.player.play(
+        createAudioResource(audio.stream, { inputType: audio.inputType, inlineVolume: false })
+      );
+      log(`guild ${this.guildId}: playing "${track.title}" (${audio.inputType})`);
+    } catch (error) {
+      this.current = null;
+      this.failures++;
+      logError(`guild ${this.guildId}: could not start "${track.title}": ${error.message}`);
+      this.starting = false;
+      if (token === this.token && this.queue.length) {
+        this.setTimer("advance", () => this.playNext().catch(() => {}), 300);
+      }
+      return;
+    }
+
+    this.starting = false;
+  }
+
+  killProcess() {
+    if (this.process) {
+      try {
+        this.process.kill();
+      } catch {
+        /* ignore */
+      }
+      this.process = null;
+    }
+  }
+
+  // Stops the current track; the Idle event queues up whatever is next.
+  stopCurrent() {
+    this.token++;
+    this.killProcess();
+    this.pausedForEmptyRoom = false;
+    try {
+      this.player.stop(true);
+    } catch {
+      /* ignore */
+    }
+    this.current = null;
+  }
+
+  scheduleIdleLeave() {
+    if (!IDLE_LEAVE_MS || !this.connection) return;
+    this.setTimer("idle", () => {
+      if (!this.current && !this.queue.length) {
+        log(`guild ${this.guildId}: idle, leaving voice`);
+        this.leave();
+      } else {
+        this.scheduleIdleLeave();
+      }
+    }, IDLE_LEAVE_MS);
+  }
+
+  onChannelEmpty() {
+    if (this.player.state.status === AudioPlayerStatus.Playing) {
+      this.player.pause(true);
+      this.pausedForEmptyRoom = true;
+    }
+    if (!EMPTY_CHANNEL_LEAVE_MS || this.timers.room) return;
+    this.setTimer("room", () => {
+      log(`guild ${this.guildId}: voice channel was empty, leaving`);
+      this.leave();
+    }, EMPTY_CHANNEL_LEAVE_MS);
+  }
+
+  onChannelActive() {
+    this.clearTimer("room");
+    if (this.pausedForEmptyRoom) {
+      this.player.unpause();
+      this.pausedForEmptyRoom = false;
+    }
+    this.scheduleIdleLeave();
+  }
+
+  leave() {
+    this.queue = [];
+    this.stopCurrent();
+    this.clearTimers();
+    if (this.connection) {
+      try {
+        this.connection.destroy();
+      } catch {
+        /* ignore */
+      }
+      this.connection = null;
+      this.channelId = null;
+    }
+  }
+
+  destroy() {
+    this.destroyed = true;
+    this.leave();
+  }
+}
+
+const sessions = new Map();
+
+function getSession(guildId) {
+  let session = sessions.get(guildId);
+  if (!session) {
+    session = new MusicSession(guildId);
+    sessions.set(guildId, session);
+  }
+  return session;
+}
 
 /* =========================================================
    STICKY NOTES
 ========================================================= */
 
-const STICKY_FILE =
-    process.env.STICKY_PATH ||
-    path.join(__dirname, "stickies.json");
-
 let stickies = {};
-
-try {
-
-    if (fs.existsSync(STICKY_FILE)) {
-
-        stickies = JSON.parse(
-            fs.readFileSync(STICKY_FILE, "utf8")
-        );
-    }
-
-} catch (error) {
-
-    console.error(
-        "Failed to load stickies:",
-        error.message
-    );
-
-    stickies = {};
-}
-
-
-function saveStickies() {
-
-    try {
-
-        fs.writeFileSync(
-            STICKY_FILE,
-            JSON.stringify(stickies, null, 2)
-        );
-
-    } catch (error) {
-
-        console.error(
-            "Failed to save stickies:",
-            error.message
-        );
-    }
-}
-
-
 const stickyTimers = new Map();
 
+function loadStickies() {
+  try {
+    if (fs.existsSync(STICKY_FILE)) stickies = JSON.parse(fs.readFileSync(STICKY_FILE, "utf8"));
+  } catch (error) {
+    logError("stickies: unreadable file, starting empty:", error.message);
+    stickies = {};
+  }
+}
+
+function saveStickies() {
+  try {
+    const tmp = `${STICKY_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(stickies, null, 2));
+    fs.renameSync(tmp, STICKY_FILE);
+  } catch (error) {
+    logError("stickies: save failed:", error.message);
+  }
+}
 
 async function repostSticky(channel) {
+  const sticky = stickies[channel.id];
+  if (!sticky) return;
 
-    const sticky = stickies[channel.id];
-
-    if (!sticky) {
-
-        return;
+  try {
+    if (sticky.lastMessageId) {
+      const old = await channel.messages.fetch(sticky.lastMessageId).catch(() => null);
+      if (old) await old.delete().catch(() => {});
     }
-
-    try {
-
-        if (sticky.lastMessageId) {
-
-            const old =
-                await channel.messages
-                    .fetch(sticky.lastMessageId)
-                    .catch(function () {
-                        return null;
-                    });
-
-            if (old) {
-
-                await old.delete().catch(
-                    function () {}
-                );
-            }
-        }
-
-        const sent =
-            await channel.send(
-                "📌 **Sticky note**\n" +
-                sticky.content
-            );
-
-        sticky.lastMessageId = sent.id;
-
-        saveStickies();
-
-    } catch (error) {
-
-        console.error(
-            "Sticky repost error:",
-            error.message
-        );
-    }
+    const sent = await channel.send(`📌 **Sticky note**\n${sticky.content}`);
+    sticky.lastMessageId = sent.id;
+    saveStickies();
+  } catch (error) {
+    logError("stickies: repost failed:", error.message);
+  }
 }
-
 
 function scheduleSticky(channel) {
-
-    if (!stickies[channel.id]) {
-
-        return;
-    }
-
-    clearTimeout(
-        stickyTimers.get(channel.id)
-    );
-
-    stickyTimers.set(
-        channel.id,
-        setTimeout(
-            function () {
-
-                stickyTimers.delete(channel.id);
-
-                repostSticky(channel);
-            },
-            2000
-        )
-    );
+  if (!stickies[channel.id]) return;
+  clearTimeout(stickyTimers.get(channel.id));
+  stickyTimers.set(
+    channel.id,
+    setTimeout(() => {
+      stickyTimers.delete(channel.id);
+      repostSticky(channel).catch(() => {});
+    }, 2000)
+  );
 }
-
-
-
-
-
-
-
-
-
 
 /* =========================================================
-   COOKIE FUNCTIONS
+   DISCORD
 ========================================================= */
 
-function getYouTubeCookieKeys() {
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildVoiceStates,
+  ],
+});
 
-    return Object.keys(process.env)
-        .filter(
-            function (key) {
+const NO_DOWNLOADER =
+  "I can't reach YouTube right now: the downloader is not installed. Set `YTDLP_PATH` or run `npm run setup-yt-dlp`.";
 
-                return /^YOUTUBE_COOKIES_\d+$/.test(
-                    key
-                );
-            }
-        )
-        .sort(
-            function (a, b) {
-
-                const numberA =
-                    parseInt(
-                        a.split("_").pop(),
-                        10
-                    );
-
-                const numberB =
-                    parseInt(
-                        b.split("_").pop(),
-                        10
-                    );
-
-                return numberA - numberB;
-            }
-        );
+function respond(message, text) {
+  const body = String(text).slice(0, 1900);
+  return message.reply(body).catch(async (error) => {
+    logError("reply failed:", error.message);
+    await message.channel.send(body).catch(() => {});
+  });
 }
 
-
-function getYouTubeCookies() {
-
-    const cookieKeys =
-        getYouTubeCookieKeys();
-
-    if (
-        cookieKeys.length > 0
-    ) {
-
-        return cookieKeys
-            .map(
-                function (key) {
-
-                    return (
-                        process.env[key] ||
-                        ""
-                    );
-                }
-            )
-            .join("");
-    }
-
-    return (
-        process.env.YOUTUBE_COOKIES ||
-        ""
-    );
+function explainYouTubeError(error) {
+  const text = String(error && error.message ? error.message : error);
+  if (/sign in to confirm you.?re not a bot|not a bot|cookies/i.test(text)) {
+    return "YouTube wants to verify this server isn't a bot. Add account cookies with `YOUTUBE_COOKIES` or `YOUTUBE_COOKIES_FILE`.";
+  }
+  if (/private video|members-only|age.?restrict/i.test(text)) {
+    return "That video is private, age-restricted, or members-only.";
+  }
+  if (/video unavailable|not a valid/i.test(text)) {
+    return "That video isn't available.";
+  }
+  if (/timed out/i.test(text)) {
+    return "YouTube took too long to answer. Try again.";
+  }
+  return text.slice(0, 240);
 }
 
+function voiceChannelOf(message) {
+  return message.member && message.member.voice ? message.member.voice.channel : null;
+}
 
-function setupYouTubeCookies() {
+function requireSameRoom(message, session) {
+  const channel = voiceChannelOf(message);
+  if (!channel) return { error: "Join a voice channel first." };
+  if (session.connection && session.channelId && session.channelId !== channel.id) {
+    return { error: `I'm already playing in <#${session.channelId}>. Join that channel to control the music.` };
+  }
+  return { channel };
+}
 
-    const cookies =
-        getYouTubeCookies();
+client.once("clientReady", () => {
+  log(`logged in as ${client.user.tag}`);
+  log(`data dir: ${DATA_DIR} | yt-dlp: ${YTDLP || "MISSING"} | ffmpeg: ${FFMPEG || "none"}`);
+  client.user.setActivity(`${PREFIX}help`, { type: ActivityType.Listening });
+});
 
-    const cookieKeys =
-        getYouTubeCookieKeys();
+client.on("voiceStateUpdate", (_oldState, newState) => {
+  const session = sessions.get(newState.guild.id);
+  if (!session || !session.connection || !session.channelId) return;
+  const channel = client.channels.cache.get(session.channelId);
+  if (!channel || !channel.members) return;
+  const humans = channel.members.filter((member) => !member.user.bot).size;
+  if (humans === 0) session.onChannelEmpty();
+  else session.onChannelActive();
+});
 
-    if (!cookies) {
+client.on("error", (error) => logError("client error:", error.message));
 
-        console.log(
-            "No YouTube cookies found. Continuing without cookies."
-        );
+client.on("shardDisconnect", () => log("shard disconnected, Discord will resume the session"));
 
-        return null;
+client.on("messageCreate", async (message) => {
+  try {
+    if (message.author.bot || !message.guild) return;
+
+    if (stickies[message.channel.id]) scheduleSticky(message.channel);
+    if (!message.content.startsWith(PREFIX)) return;
+
+    const args = message.content.slice(PREFIX.length).trim().split(/\s+/);
+    const command = (args.shift() || "").toLowerCase();
+    if (!command) return;
+
+    const session = getSession(message.guild.id);
+
+    if (command === "hi") {
+      return respond(message, "ano na naman kailangan mo?");
     }
 
-    try {
+    if (command === "ping") {
+      return respond(message, `${Math.max(0, Math.round(client.ws.ping))}ms`);
+    }
 
-        fs.writeFileSync(
-            cookiesPath,
-            cookies,
-            {
-                encoding: "utf8",
-                mode: 0o600
-            }
+    if (command === "help") {
+      return respond(
+        message,
+        [
+          `**🎵 Music commands** (prefix \`${PREFIX}\`)`,
+          "",
+          "`play <song | YouTube link | playlist>` — play or queue",
+          "`queue` — show what's queued",
+          "`pause` / `resume`",
+          "`skip` — next track",
+          "`stop` — stop and clear the queue",
+          "`join` / `leave`",
+          "`sticky <note>` / `unsticky` — pin a note to this channel",
+          "`ping`",
+        ].join("\n")
+      );
+    }
+
+    if (command === "join") {
+      const channel = voiceChannelOf(message);
+      if (!channel) return respond(message, "Join a voice channel first.");
+      if (!channel.joinable) return respond(message, "I don't have permission to join that channel.");
+      await session.connect(channel, message.guild);
+      return respond(message, "Joined your voice channel.");
+    }
+
+    if (command === "pause") {
+      if (!session.current) return respond(message, "Nothing is playing.");
+      return respond(
+        message,
+        session.player.pause()
+          ? `⏸️ Paused: **${session.current.title}**`
+          : "I couldn't pause right now."
+      );
+    }
+
+    if (command === "resume" || command === "unpause") {
+      if (session.player.state.status !== AudioPlayerStatus.Paused) {
+        return respond(message, "Nothing is paused.");
+      }
+      return respond(
+        message,
+        session.player.unpause() ? `▶️ Resumed: **${session.current.title}**` : "I couldn't resume right now."
+      );
+    }
+
+    if (command === "skip") {
+      if (!session.current) return respond(message, "Nothing is playing.");
+      const skipped = session.current.title;
+      session.stopCurrent();
+      return respond(
+        message,
+        session.queue.length ? `⏭️ Skipped **${skipped}**` : `⏭️ Skipped **${skipped}**. The queue is empty.`
+      );
+    }
+
+    if (command === "stop") {
+      session.queue = [];
+      session.stopCurrent();
+      return respond(message, "⏹️ Stopped and cleared the queue.");
+    }
+
+    if (command === "leave") {
+      session.leave();
+      sessions.delete(message.guild.id);
+      return respond(message, "👋 Left the voice channel.");
+    }
+
+    if (command === "queue") {
+      if (!session.current && !session.queue.length) return respond(message, "📭 The queue is empty.");
+
+      const lines = [];
+      if (session.current) lines.push(`🎵 **Now playing:** ${session.current.title}`);
+      if (session.queue.length) {
+        lines.push("", `📋 **Up next (${session.queue.length}):**`);
+        session.queue
+          .slice(0, 15)
+          .forEach((track, index) => lines.push(`${index + 1}. ${track.title}`));
+        if (session.queue.length > 15) lines.push("", `…and ${session.queue.length - 15} more.`);
+      }
+      return respond(message, lines.join("\n"));
+    }
+
+    if (command === "sticky" || command === "unsticky") {
+      if (!message.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) {
+        return respond(message, "You need the Manage Messages permission to do that.");
+      }
+
+      if (command === "unsticky") {
+        const sticky = stickies[message.channel.id];
+        if (!sticky) return respond(message, "There's no sticky note in this channel.");
+        if (sticky.lastMessageId) {
+          const old = await message.channel.messages.fetch(sticky.lastMessageId).catch(() => null);
+          if (old) await old.delete().catch(() => {});
+        }
+        clearTimeout(stickyTimers.get(message.channel.id));
+        delete stickies[message.channel.id];
+        saveStickies();
+        return respond(message, "📌 Sticky note removed.");
+      }
+
+      const content = message.content.slice(PREFIX.length + command.length).trim();
+      if (!content) return respond(message, `**Usage:** \`${PREFIX}sticky <your note>\``);
+      if (content.length > 1900) return respond(message, "That note is too long. Keep it under 1900 characters.");
+
+      const previous = stickies[message.channel.id];
+      stickies[message.channel.id] = { content, lastMessageId: previous ? previous.lastMessageId : null };
+      clearTimeout(stickyTimers.get(message.channel.id));
+      await repostSticky(message.channel);
+      return;
+    }
+
+    if (command === "play") {
+      if (!YTDLP) return respond(message, NO_DOWNLOADER);
+
+      const query = args.join(" ").trim();
+      if (!query) {
+        return respond(
+          message,
+          [
+            "**Usage:**",
+            `\`${PREFIX}play <song>\``,
+            `\`${PREFIX}play <YouTube video link>\``,
+            `\`${PREFIX}play <YouTube playlist link>\``,
+          ].join("\n")
         );
+      }
 
-        if (
-            cookieKeys.length > 0
-        ) {
+      const room = requireSameRoom(message, session);
+      if (room.error) return respond(message, room.error);
 
-            console.log(
-                "YouTube cookies loaded from " +
-                cookieKeys.length +
-                " variable(s)."
-            );
+      const status = await respond(message, "🔎 Looking that up…").catch(() => null);
+      const setStatus = (text) => (status ? status.edit(String(text).slice(0, 1900)).catch(() => {}) : respond(message, text));
 
+      try {
+        await session.connect(room.channel, message.guild);
+
+        let tracks = [];
+        let note = "";
+
+        if (isPlaylistUrl(query)) {
+          note = "📋 Reading the playlist…";
+          await setStatus(note);
+          tracks = await getPlaylist(query);
+          if (!tracks.length) return await setStatus("❌ I couldn't find any songs in that playlist.");
+        } else if (isYouTubeUrl(query)) {
+          const track = await getVideoInfo(query);
+          if (!track) return await setStatus("❌ I couldn't read that YouTube link.");
+          tracks = [track];
+        } else if (isUrl(query)) {
+          return await setStatus(
+            `❌ Only YouTube links work here.\n\nUse \`${PREFIX}help\` to see what this bot does.`
+          );
         } else {
-
-            console.log(
-                "YouTube cookies loaded."
-            );
+          const track = await searchYouTube(query);
+          if (!track) return await setStatus("❌ I couldn't find that song.");
+          tracks = [track];
         }
 
-        console.log(
-            "YouTube cookie data length:",
-            cookies.length
-        );
+        const wasPlaying = Boolean(session.current);
+        let added = 0;
+        for (const track of tracks) {
+          if (!session.enqueue(track)) break;
+          added++;
+        }
 
-        return cookiesPath;
+        if (!added) return await setStatus(`❌ The queue is full (${MAX_QUEUE} songs).`);
 
-    } catch (error) {
+        if (added === 1) {
+          await setStatus(
+            wasPlaying ? `➕ Queued: **${tracks[0].title}**` : `🎵 Now playing: **${tracks[0].title}**`
+          );
+        } else {
+          await setStatus(
+            `✅ Added **${added}** songs — starting with **${tracks[0].title}**` +
+              (added < tracks.length ? ` (${tracks.length - added} skipped, queue is full)` : "")
+          );
+        }
 
-        console.error(
-            "Failed to create YouTube cookies file:",
-            error.message
-        );
-
-        return null;
+        if (!session.current && !session.starting) {
+          await session.playNext();
+        }
+      } catch (error) {
+        logError(`play failed in guild ${message.guild.id}:`, error.message);
+        await setStatus(`❌ ${explainYouTubeError(error)}`);
+      }
+      return;
     }
-}
-
-
-/* =========================================================
-   NODE VERSION
-========================================================= */
-
-function getNodeMajorVersion() {
-
-    return parseInt(
-        process.versions.node.split(".")[0],
-        10
-    );
-}
-
+  } catch (error) {
+    logError("message handler error:", error.stack || error.message);
+  }
+});
 
 /* =========================================================
-   SETUP YT-DLP
+   STARTUP
 ========================================================= */
 
-async function setupYtDlp() {
+function reportEnvironment() {
+  log(`node ${process.versions.node} | platform ${process.platform}/${process.arch} | data dir ${DATA_DIR}`);
+  try {
+    log(require("@discordjs/voice").generateDependencyReport());
+  } catch (error) {
+    logError("dependency report failed:", error.message);
+  }
+}
 
-    console.log(
-        "Setting up yt-dlp..."
-    );
+async function main() {
+  reportEnvironment();
 
-    ytDlp =
-        new YTDlpWrap(
-            ytDlpPath
-        );
+  if (!BOT_TOKEN) {
+    logError("no token: set DISCORD_TOKEN (FadeHost sets this) or TOKEN, then redeploy.");
+    process.exit(1);
+  }
 
+  cookiesReady = writeCookieFile();
+
+  if (!YTDLP) {
+    logError("yt-dlp was not found. Run `npm run setup-yt-dlp`, or set YTDLP_PATH.");
+  } else {
+    const version = await run(YTDLP, ["--version"], 30000)
+      .then((result) => (result.code === 0 ? result.stdout.trim() : ""))
+      .catch(() => "");
+    ytFlags = await detectYtDlpFlags();
+    log(`yt-dlp ${version || "unknown version"} ready (flags: ${ytFlags.length ? ytFlags.join(" ") : "none"})`);
+  }
+
+  if (!FFMPEG) log("ffmpeg not present — Opus-passthrough playback only");
+  else if (!CAN_TRANSCODE) log("ffmpeg found but no Opus encoder — transcoding disabled");
+
+  loadStickies();
+  await client.login(BOT_TOKEN);
+}
+
+let shuttingDown = false;
+
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log(`${signal}: shutting down`);
+  for (const session of sessions.values()) {
     try {
-
-        const version =
-            await ytDlp.execPromise([
-                "--version"
-            ]);
-
-        console.log(
-            "yt-dlp is ready. Version:",
-            String(version).trim()
-        );
-
-        setupYouTubeCookies();
-
-        console.log(
-            "Node.js version:",
-            process.versions.node
-        );
-
-    } catch (error) {
-
-        console.error(
-            "yt-dlp setup failed:",
-            error.message
-        );
-
-        process.exit(1);
+      session.destroy();
+    } catch {
+      /* ignore */
     }
+  }
+  saveStickies();
+  const force = setTimeout(() => process.exit(0), 4000);
+  force.unref();
+  client.destroy().then(() => process.exit(0), () => process.exit(0));
 }
 
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("unhandledRejection", (reason) => logError("unhandled rejection:", reason));
+process.on("uncaughtException", (error) => {
+  logError("uncaught exception:", error.stack || error.message);
+  process.exit(1);
+});
 
-/* =========================================================
-   URL CHECK
-========================================================= */
-
-function isUrl(input) {
-
-    try {
-
-        const url =
-            new URL(input);
-
-        return (
-            url.protocol === "http:" ||
-            url.protocol === "https:"
-        );
-
-    } catch (error) {
-
-        return false;
-    }
+if (require.main === module) {
+  main().catch((error) => {
+    logError("failed to start:", error.stack || error.message);
+    process.exit(1);
+  });
 }
 
-
-/* =========================================================
-   YOUTUBE URL CHECK
-========================================================= */
-
-function isYouTubeUrl(input) {
-
-    try {
-
-        const url =
-            new URL(input);
-
-        const hostname =
-            url.hostname
-                .toLowerCase()
-                .replace(/^www\./, "");
-
-        return (
-            hostname === "youtube.com" ||
-            hostname === "youtu.be" ||
-            hostname.endsWith(
-                ".youtube.com"
-            )
-        );
-
-    } catch (error) {
-
-        return false;
-    }
-}
-
-
-/* =========================================================
-   YOUTUBE PLAYLIST CHECK
-========================================================= */
-
-function isYouTubePlaylistUrl(input) {
-
-    try {
-
-        const url =
-            new URL(input);
-
-        const hostname =
-            url.hostname
-                .toLowerCase()
-                .replace(/^www\./, "");
-
-        const isYouTube =
-            hostname === "youtube.com" ||
-            hostname === "youtu.be" ||
-            hostname.endsWith(
-                ".youtube.com"
-            );
-
-        return (
-            isYouTube &&
-            url.searchParams.has("list")
-        );
-
-    } catch (error) {
-
-        return false;
-    }
-}
-
-
-/* =========================================================
-   SEARCH YOUTUBE
-========================================================= */
-
-async function searchYouTube(query) {
-
-    console.log(
-        "Searching YouTube for:",
-        query
-    );
-
-    try {
-
-        const args = [
-
-            "--dump-single-json",
-
-            "--flat-playlist",
-
-            "--no-warnings",
-
-            "--skip-download"
-        ];
-
-
-        if (
-            getNodeMajorVersion() >= 22
-        ) {
-
-            args.push(
-                "--js-runtimes",
-                "node"
-            );
-
-            args.push(
-                "--remote-components",
-                "ejs:github"
-            );
-        }
-
-
-        if (
-            fs.existsSync(cookiesPath)
-        ) {
-
-            args.push(
-                "--cookies",
-                cookiesPath
-            );
-        }
-
-
-        args.push(
-            "ytsearch1:" +
-            query
-        );
-
-
-        const output =
-            await ytDlp.execPromise(
-                args
-            );
-
-
-        const data =
-            JSON.parse(
-                String(output)
-            );
-
-
-        if (
-            !data ||
-            !data.entries ||
-            data.entries.length === 0
-        ) {
-
-            return null;
-        }
-
-
-        const video =
-            data.entries[0];
-
-
-        if (!video.id) {
-
-            return null;
-        }
-
-
-        const track = {
-
-            id: video.id,
-
-            title:
-                video.title ||
-                "Unknown title",
-
-            url:
-                "https://www.youtube.com/watch?v=" +
-                video.id
-        };
-
-
-        console.log(
-            "Found:",
-            track.title
-        );
-
-
-        return track;
-
-    } catch (error) {
-
-        console.error(
-            "YouTube search error:",
-            error.message
-        );
-
-        return null;
-    }
-}
-
-
-/* =========================================================
-   GET SINGLE VIDEO INFO
-========================================================= */
-
-async function getVideoInfo(url) {
-
-    try {
-
-        const args = [
-
-            "--dump-single-json",
-
-            "--no-warnings",
-
-            "--skip-download",
-
-            "--no-playlist"
-        ];
-
-
-        if (
-            getNodeMajorVersion() >= 22
-        ) {
-
-            args.push(
-                "--js-runtimes",
-                "node"
-            );
-
-            args.push(
-                "--remote-components",
-                "ejs:github"
-            );
-        }
-
-
-        if (
-            fs.existsSync(cookiesPath)
-        ) {
-
-            args.push(
-                "--cookies",
-                cookiesPath
-            );
-        }
-
-
-        args.push(url);
-
-
-        const output =
-            await ytDlp.execPromise(
-                args
-            );
-
-
-        const info =
-            JSON.parse(
-                String(output)
-            );
-
-
-        if (!info) {
-
-            return null;
-        }
-
-
-        if (
-            info._type === "playlist"
-        ) {
-
-            return null;
-        }
-
-
-        if (!info.id) {
-
-            return null;
-        }
-
-
-        return {
-
-            id: info.id,
-
-            title:
-                info.title ||
-                "Unknown title",
-
-            url:
-                info.webpage_url ||
-                url
-        };
-
-    } catch (error) {
-
-        console.error(
-            "Video info error:",
-            error.message
-        );
-
-        return null;
-    }
-}
-
-
-/* =========================================================
-   GET YOUTUBE PLAYLIST
-========================================================= */
-
-async function getYouTubePlaylist(url) {
-
-    console.log(
-        "Reading YouTube playlist..."
-    );
-
-    try {
-
-        const args = [
-
-            "--dump-single-json",
-
-            "--flat-playlist",
-
-            "--no-warnings",
-
-            "--skip-download"
-        ];
-
-
-        if (
-            getNodeMajorVersion() >= 22
-        ) {
-
-            args.push(
-                "--js-runtimes",
-                "node"
-            );
-
-            args.push(
-                "--remote-components",
-                "ejs:github"
-            );
-        }
-
-
-        if (
-            fs.existsSync(cookiesPath)
-        ) {
-
-            args.push(
-                "--cookies",
-                cookiesPath
-            );
-        }
-
-
-        args.push(url);
-
-
-        const output =
-            await ytDlp.execPromise(
-                args
-            );
-
-
-        const data =
-            JSON.parse(
-                String(output)
-            );
-
-
-        if (
-            !data ||
-            !data.entries
-        ) {
-
-            return [];
-        }
-
-
-        const tracks = [];
-
-
-        for (
-            const item of data.entries
-        ) {
-
-            if (
-                !item ||
-                !item.id
-            ) {
-
-                continue;
-            }
-
-
-            tracks.push({
-
-                id: item.id,
-
-                title:
-                    item.title ||
-                    "Unknown title",
-
-                url:
-                    "https://www.youtube.com/watch?v=" +
-                    item.id
-            });
-        }
-
-
-        console.log(
-            "Playlist tracks found:",
-            tracks.length
-        );
-
-
-        return tracks;
-
-    } catch (error) {
-
-        console.error(
-            "Playlist error:",
-            error.message
-        );
-
-        return [];
-    }
-}
-
-
-/* =========================================================
-   AUDIO STREAM
-
-   YT-DLP
-       ↓
-   FFMPEG
-       ↓
-   RAW PCM 48kHz / Stereo
-       ↓
-   @discordjs/opus
-       ↓
-   Discord
-========================================================= */
-
-function getAudioStream(
-    url,
-    guildId,
-    thisPlayback
-) {
-
-    return new Promise(
-        function (resolve, reject) {
-
-            const music =
-                getGuildMusic(
-                    guildId
-                );
-
-
-            if (
-                thisPlayback !==
-                music.playbackId
-            ) {
-
-                reject(
-                    new Error(
-                        "Playback request was replaced."
-                    )
-                );
-
-                return;
-            }
-
-
-            console.log(
-                "Starting audio stream for guild " +
-                guildId +
-                "..."
-            );
-
-
-            let ytProcess =
-                null;
-
-            let ffmpegProcess =
-                null;
-
-            let resolved =
-                false;
-
-            let ytError =
-                "";
-
-            let ffmpegError =
-                "";
-
-
-            try {
-
-                /* =========================================
-                   YT-DLP
-                ========================================= */
-
-                const ytArgs = [
-
-                    "-f",
-                    "bestaudio/best",
-
-                    "--no-playlist",
-
-                    "--no-warnings",
-
-                    "--no-progress",
-
-                    "-o",
-                    "-",
-
-                    url
-                ];
-
-
-                /* =========================================
-                   NODE JS RUNTIME
-                ========================================= */
-
-                if (
-                    getNodeMajorVersion() >= 22
-                ) {
-
-                    ytArgs.splice(
-
-                        ytArgs.length - 1,
-
-                        0,
-
-                        "--js-runtimes",
-                        "node",
-
-                        "--remote-components",
-                        "ejs:github"
-                    );
-                }
-
-
-                /* =========================================
-                   YOUTUBE COOKIES
-                ========================================= */
-
-                if (
-                    fs.existsSync(
-                        cookiesPath
-                    )
-                ) {
-
-                    ytArgs.splice(
-
-                        ytArgs.length - 1,
-
-                        0,
-
-                        "--cookies",
-                        cookiesPath
-                    );
-                }
-
-
-                /* =========================================
-                   START YT-DLP
-                ========================================= */
-
-                ytProcess =
-                    spawn(
-
-                        ytDlpPath,
-
-                        ytArgs,
-
-                        {
-                            stdio: [
-                                "ignore",
-                                "pipe",
-                                "pipe"
-                            ]
-                        }
-                    );
-
-
-                /* =========================================
-                   FFMPEG
-
-                   Convert YouTube audio to
-                   raw PCM.
-
-                   48000 Hz
-                   Stereo
-                   signed 16-bit
-                ========================================= */
-
-                ffmpegProcess =
-                    spawn(
-
-                        ffmpegPath,
-
-                        [
-
-                            "-hide_banner",
-
-                            "-loglevel",
-                            "error",
-
-                            "-i",
-                            "pipe:0",
-
-                            "-vn",
-
-                            "-f",
-                            "s16le",
-
-                            "-ar",
-                            "48000",
-
-                            "-ac",
-                            "2",
-
-                            "pipe:1"
-
-                        ],
-
-                        {
-                            stdio: [
-                                "pipe",
-                                "pipe",
-                                "pipe"
-                            ]
-                        }
-                    );
-
-
-                /* =========================================
-                   PROCESS CONTROLLER
-                ========================================= */
-
-                const controller = {
-
-                    yt:
-                        ytProcess,
-
-                    ffmpeg:
-                        ffmpegProcess,
-
-                    kill:
-                        function () {
-
-                            console.log(
-                                "Killing audio processes in guild " +
-                                guildId
-                            );
-
-
-                            try {
-
-                                if (
-                                    ytProcess &&
-                                    !ytProcess.killed
-                                ) {
-
-                                    ytProcess.kill(
-                                        "SIGKILL"
-                                    );
-                                }
-
-                            } catch (error) {}
-
-
-                            try {
-
-                                if (
-                                    ffmpegProcess &&
-                                    !ffmpegProcess.killed
-                                ) {
-
-                                    ffmpegProcess.kill(
-                                        "SIGKILL"
-                                    );
-                                }
-
-                            } catch (error) {}
-                        }
-                };
-
-
-                music.currentProcess =
-                    controller;
-
-
-                /* =========================================
-                   YT-DLP STDERR
-                ========================================= */
-
-                ytProcess.stderr.on(
-
-                    "data",
-
-                    function (data) {
-
-                        const text =
-                            data.toString();
-
-                        ytError += text;
-
-
-                        if (
-                            text
-                                .toUpperCase()
-                                .includes("ERROR")
-                        ) {
-
-                            console.error(
-                                "yt-dlp:",
-                                text.trim()
-                            );
-                        }
-                    }
-                );
-
-
-                /* =========================================
-                   FFMPEG STDERR
-                ========================================= */
-
-                ffmpegProcess.stderr.on(
-
-                    "data",
-
-                    function (data) {
-
-                        const text =
-                            data.toString();
-
-                        ffmpegError += text;
-
-
-                        if (
-                            text.trim()
-                        ) {
-
-                            console.error(
-                                "FFmpeg:",
-                                text.trim()
-                            );
-                        }
-                    }
-                );
-
-
-                /* =========================================
-                   PIPE ERRORS
-                ========================================= */
-
-                ytProcess.stdout.on(
-
-                    "error",
-
-                    function (error) {
-
-                        if (
-                            error.code ===
-                            "EPIPE"
-                        ) {
-
-                            return;
-                        }
-
-
-                        console.error(
-                            "yt-dlp stdout error:",
-                            error.message
-                        );
-                    }
-                );
-
-
-                ffmpegProcess.stdin.on(
-
-                    "error",
-
-                    function (error) {
-
-                        if (
-                            error.code ===
-                            "EPIPE"
-                        ) {
-
-                            return;
-                        }
-
-
-                        console.error(
-                            "FFmpeg stdin error:",
-                            error.message
-                        );
-                    }
-                );
-
-
-                ffmpegProcess.stdout.on(
-
-                    "error",
-
-                    function (error) {
-
-                        if (
-                            error.code ===
-                            "EPIPE"
-                        ) {
-
-                            return;
-                        }
-
-
-                        console.error(
-                            "FFmpeg stdout error:",
-                            error.message
-                        );
-                    }
-                );
-
-
-                /* =========================================
-                   YT-DLP -> FFMPEG
-                ========================================= */
-
-                ytProcess.stdout.pipe(
-                    ffmpegProcess.stdin
-                );
-
-
-                /* =========================================
-                   FIRST AUDIO DATA
-                ========================================= */
-
-                ffmpegProcess.stdout.once(
-
-                    "data",
-
-                    function (data) {
-
-                        if (
-                            resolved
-                        ) {
-
-                            return;
-                        }
-
-
-                        if (
-                            thisPlayback !==
-                            music.playbackId
-                        ) {
-
-                            return;
-                        }
-
-
-                        if (
-                            !data ||
-                            data.length === 0
-                        ) {
-
-                            return;
-                        }
-
-
-                        resolved =
-                            true;
-
-
-                        console.log(
-                            "yt-dlp started sending audio data in guild " +
-                            guildId
-                        );
-
-
-                        resolve({
-
-                            stream:
-                                ffmpegProcess.stdout,
-
-                            process:
-                                controller
-                        });
-                    }
-                );
-
-
-                /* =========================================
-                   YT-DLP ERROR
-                ========================================= */
-
-                ytProcess.on(
-
-                    "error",
-
-                    function (error) {
-
-                        console.error(
-                            "yt-dlp process error:",
-                            error.message
-                        );
-
-
-                        if (
-                            !resolved
-                        ) {
-
-                            resolved =
-                                true;
-
-                            reject(error);
-                        }
-                    }
-                );
-
-
-                /* =========================================
-                   FFMPEG ERROR
-                ========================================= */
-
-                ffmpegProcess.on(
-
-                    "error",
-
-                    function (error) {
-
-                        console.error(
-                            "FFmpeg process error:",
-                            error.message
-                        );
-
-
-                        if (
-                            !resolved
-                        ) {
-
-                            resolved =
-                                true;
-
-                            reject(error);
-                        }
-                    }
-                );
-
-
-                /* =========================================
-                   YT-DLP CLOSE
-                ========================================= */
-
-                ytProcess.on(
-
-                    "close",
-
-                    function (code) {
-
-                        console.log(
-                            "yt-dlp process closed with code " +
-                            code +
-                            " in guild " +
-                            guildId
-                        );
-
-
-                        if (
-                            code !== 0 &&
-                            !resolved &&
-                            thisPlayback ===
-                                music.playbackId
-                        ) {
-
-                            resolved =
-                                true;
-
-
-                            reject(
-
-                                new Error(
-
-                                    "yt-dlp exited with code " +
-                                    code +
-                                    ". " +
-                                    ytError.trim()
-                                )
-                            );
-                        }
-                    }
-                );
-
-
-                /* =========================================
-                   FFMPEG CLOSE
-                ========================================= */
-
-                ffmpegProcess.on(
-
-                    "close",
-
-                    function (code) {
-
-                        console.log(
-                            "FFmpeg closed with code " +
-                            code +
-                            " in guild " +
-                            guildId
-                        );
-
-
-                        if (
-                            code !== 0 &&
-                            code !== null &&
-                            !resolved &&
-                            thisPlayback ===
-                                music.playbackId
-                        ) {
-
-                            resolved =
-                                true;
-
-
-                            reject(
-
-                                new Error(
-
-                                    "FFmpeg exited with code " +
-                                    code +
-                                    ". " +
-                                    ffmpegError.trim()
-                                )
-                            );
-                        }
-                    }
-                );
-
-            } catch (error) {
-
-                console.error(
-                    "Audio stream setup error:",
-                    error.message
-                );
-
-
-                try {
-
-                    if (ytProcess) {
-
-                        ytProcess.kill(
-                            "SIGKILL"
-                        );
-                    }
-
-                } catch (err) {}
-
-
-                try {
-
-                    if (ffmpegProcess) {
-
-                        ffmpegProcess.kill(
-                            "SIGKILL"
-                        );
-                    }
-
-                } catch (err) {}
-
-
-                reject(error);
-            }
-        }
-    );
-}
-
-
-/* =========================================================
-   CONNECT TO VOICE
-========================================================= */
-
-async function connectToVoice(
-    message,
-    music
-) {
-
-    const voiceChannel =
-        message.member &&
-        message.member.voice &&
-        message.member.voice.channel;
-
-
-    if (!voiceChannel) {
-
-        throw new Error(
-            "You need to join a voice channel first."
-        );
-    }
-
-
-    if (
-        music.connection &&
-        music.connection.state.status ===
-            VoiceConnectionStatus.Ready
-    ) {
-
-        return;
-    }
-
-
-    if (
-        music.connection
-    ) {
-
-        try {
-
-            music.connection.destroy();
-
-        } catch (error) {}
-
-        music.connection =
-            null;
-    }
-
-
-    const connection =
-        joinVoiceChannel({
-
-            channelId:
-                voiceChannel.id,
-
-            guildId:
-                message.guild.id,
-
-            adapterCreator:
-                message.guild
-                    .voiceAdapterCreator,
-
-            selfDeaf:
-                true
-        });
-
-
-    await entersState(
-
-        connection,
-
-        VoiceConnectionStatus.Ready,
-
-        30000
-    );
-
-
-    connection.subscribe(
-        music.player
-    );
-
-
-    music.connection =
-        connection;
-
-
-    console.log(
-        "Connected to voice channel " +
-        voiceChannel.name +
-        " in guild " +
-        message.guild.id
-    );
-}
-
-
-/* =========================================================
-   PLAY NEXT
-========================================================= */
-
-async function playNext(
-    guildId
-) {
-
-    const music =
-        getGuildMusic(
-            guildId
-        );
-
-
-    if (
-        music.queue.length === 0
-    ) {
-
-        music.currentTrack =
-            null;
-
-        music.isPlaying =
-            false;
-
-        music.currentProcess =
-            null;
-
-        return;
-    }
-
-
-    const track =
-        music.queue.shift();
-
-
-    music.currentTrack =
-        track;
-
-
-    music.playbackId++;
-
-
-    const thisPlayback =
-        music.playbackId;
-
-
-    console.log(
-        "Playing playback #" +
-        thisPlayback +
-        " in guild " +
-        guildId +
-        ": " +
-        track.title
-    );
-
-
-    try {
-
-        const audio =
-            await getAudioStream(
-
-                track.url,
-
-                guildId,
-
-                thisPlayback
-            );
-
-
-        if (
-            thisPlayback !==
-            music.playbackId
-        ) {
-
-            try {
-
-                if (
-                    audio.process
-                ) {
-
-                    audio.process.kill();
-                }
-
-            } catch (error) {}
-
-            return;
-        }
-
-
-        /* =========================================
-           RAW PCM
-
-           @discordjs/opus will encode
-           the PCM audio for Discord.
-        ========================================= */
-
-        const resource =
-            createAudioResource(
-
-                audio.stream,
-
-                {
-                    inputType:
-                        StreamType.Raw
-                }
-            );
-
-
-        music.currentProcess =
-            audio.process;
-
-
-        music.player.play(
-            resource
-        );
-
-
-        console.log(
-            "Audio player started in guild " +
-            guildId +
-            ": " +
-            track.title
-        );
-
-    } catch (error) {
-
-        console.error(
-            "Playback error in guild " +
-            guildId +
-            ":",
-            error.message
-        );
-
-
-        music.currentProcess =
-            null;
-
-        music.currentTrack =
-            null;
-
-        music.isPlaying =
-            false;
-
-
-        if (
-            music.queue.length > 0
-        ) {
-
-            setTimeout(
-
-                function () {
-
-                    playNext(
-                        guildId
-                    ).catch(
-
-                        function (nextError) {
-
-                            console.error(
-                                "Next track error:",
-                                nextError.message
-                            );
-                        }
-                    );
-
-                },
-
-                500
-            );
-        }
-    }
-}
-
-
-/* =========================================================
-   STOP GUILD AUDIO
-========================================================= */
-
-function stopGuildAudio(
-    guildId
-) {
-
-    const music =
-        getGuildMusic(
-            guildId
-        );
-
-
-    console.log(
-        "Stopping audio in guild " +
-        guildId
-    );
-
-
-    music.playbackId++;
-
-
-    if (
-        music.currentProcess
-    ) {
-
-        try {
-
-            music.currentProcess.kill();
-
-        } catch (error) {}
-
-        music.currentProcess =
-            null;
-    }
-
-
-    try {
-
-        music.player.stop(
-            true
-        );
-
-    } catch (error) {}
-
-
-    music.currentTrack =
-        null;
-
-    music.isPlaying =
-        false;
-}
-
-
-/* =========================================================
-   DISCORD READY
-========================================================= */
-
-client.once(
-
-    "clientReady",
-
-    function () {
-
-        console.log(
-            "Logged in as " +
-            client.user.tag +
-            "!"
-        );
-
-
-        console.log(
-            "YURI BOT is ready."
-        );
-
-
-        client.user.setActivity(
-
-            "!help",
-
-            {
-                type:
-                    ActivityType.Listening
-            }
-        );
-    }
-);
-
-
-/* =========================================================
-   MESSAGE HANDLER
-========================================================= */
-
-client.on(
-
-    "messageCreate",
-
-    async function (message) {
-
-        /* =============================================
-           IGNORE BOTS
-        ============================================= */
-
-        if (
-            message.author.bot
-        ) {
-
-            return;
-        }
-
-        /* =============================================
-           STICKY NOTE REPOST
-        ============================================= */
-        
-        if (
-            message.guild &&
-            stickies[message.channel.id]
-        ) {
-        
-            scheduleSticky(message.channel);
-        }
-
-        
-        /* =============================================
-           PREFIX
-        ============================================= */
-
-        if (
-            !message.content.startsWith(
-                PREFIX
-            )
-        ) {
-
-            return;
-        }
-
-
-        /* =============================================
-           SERVER ONLY
-        ============================================= */
-
-        if (
-            !message.guild
-        ) {
-
-            return;
-        }
-
-
-        /* =============================================
-           PARSE COMMAND
-        ============================================= */
-
-        const args =
-            message.content
-                .slice(PREFIX.length)
-                .trim()
-                .split(/\s+/);
-
-
-        const command =
-            args.shift();
-
-
-        if (!command) {
-
-            return;
-        }
-
-
-        const lowerCommand =
-            command.toLowerCase();
-
-
-        /* =============================================
-           SERVER MUSIC STATE
-        ============================================= */
-
-        const guildId =
-            message.guild.id;
-
-
-        const music =
-            getGuildMusic(
-                guildId
-            );
-
-
-        /* =================================================
-           HELLO
-        ================================================= */
-
-        if (
-            lowerCommand === "hi"
-        ) {
-
-            await message.reply(
-                "ano na naman kailangan mo?"
-            );
-
-            return;
-        }
-
-
-        /* =================================================
-           PING
-        ================================================= */
-
-        if (
-            lowerCommand === "ping"
-        ) {
-
-            await message.reply(
-
-                client.ws.ping +
-                "ms"
-            );
-
-            return;
-        }
-
-
-        /* =================================================
-           JOIN
-        ================================================= */
-
-        if (
-            lowerCommand === "join"
-        ) {
-
-            try {
-
-                await connectToVoice(
-                    message,
-                    music
-                );
-
-
-                await message.reply(
-                    "Joined your voice channel."
-                );
-
-            } catch (error) {
-
-                console.error(
-                    "Join error:",
-                    error.message
-                );
-
-
-                await message.reply(
-                    "I couldn't join your voice channel."
-                );
-            }
-
-            return;
-        }
-
-
-        /* =================================================
-               PAUSE
-         ================================================= */
-            
-            if (
-                lowerCommand === "pause"
-            ) {
-            
-                if (
-                    !music.currentTrack
-                ) {
-            
-                    await message.reply(
-                        "Nothing is currently playing."
-                    );
-            
-                    return;
-                }
-            
-            
-                if (
-                    music.player.state.status ===
-                    AudioPlayerStatus.Paused
-                ) {
-            
-                    await message.reply(
-                        "⏸️ Already paused. Use `!resume` to continue."
-                    );
-            
-                    return;
-                }
-            
-            
-                const paused =
-                    music.player.pause();
-            
-            
-                if (paused) {
-            
-                    await message.reply(
-                        "⏸️ Paused: **" +
-                        music.currentTrack.title +
-                        "**"
-                    );
-            
-                } else {
-            
-                    await message.reply(
-                        "I couldn't pause right now."
-                    );
-                }
-            
-                return;
-            }
-
-
-/* =================================================
-   RESUME
-================================================= */
-
-            if (
-                lowerCommand === "resume" ||
-                lowerCommand === "unpause"
-            ) {
-            
-                if (
-                    music.player.state.status !==
-                    AudioPlayerStatus.Paused
-                ) {
-            
-                    await message.reply(
-                        "Nothing is paused."
-                    );
-            
-                    return;
-                }
-            
-            
-                const resumed =
-                    music.player.unpause();
-            
-            
-                if (resumed) {
-            
-                    await message.reply(
-                        "▶️ Resumed: **" +
-                        music.currentTrack.title +
-                        "**"
-                    );
-            
-                } else {
-            
-                    await message.reply(
-                        "I couldn't resume right now."
-                    );
-                }
-            
-                return;
-            }
-
-        /* =================================================
-           PLAY
-        ================================================= */
-
-        if (
-            lowerCommand === "play"
-        ) {
-
-            const query =
-                args.join(" ");
-
-
-            if (!query) {
-
-                await message.reply(
-
-                    [
-                        "**Usage:**",
-
-                        "`!play <song>`",
-
-                        "`!play <YouTube video link>`",
-
-                        "`!play <YouTube playlist link>`"
-
-                    ].join("\n")
-                );
-
-                return;
-            }
-
-
-            const voiceChannel =
-                message.member &&
-                message.member.voice &&
-                message.member.voice.channel;
-
-
-            if (!voiceChannel) {
-
-                await message.reply(
-                    "Join a voice channel first."
-                );
-
-                return;
-            }
-
-
-            let statusMessage =
-                null;
-
-
-            try {
-
-                /* =====================================
-                   CONNECT
-                ===================================== */
-
-                await connectToVoice(
-                    message,
-                    music
-                );
-
-
-                /* =====================================
-                   YOUTUBE PLAYLIST
-                ===================================== */
-
-                if (
-                    isYouTubePlaylistUrl(
-                        query
-                    )
-                ) {
-
-                    statusMessage =
-                        await message.reply(
-                            "📋 Reading YouTube playlist..."
-                        );
-
-
-                    const tracks =
-                        await getYouTubePlaylist(
-                            query
-                        );
-
-
-                    if (
-                        tracks.length === 0
-                    ) {
-
-                        await statusMessage.edit(
-                            "❌ I couldn't find any songs in that playlist."
-                        );
-
-                        return;
-                    }
-
-
-                    for (
-                        const track of tracks
-                    ) {
-
-                        music.queue.push(
-                            track
-                        );
-                    }
-
-
-                    await statusMessage.edit(
-
-                        "✅ Added **" +
-                        tracks.length +
-                        "** songs to the queue."
-                    );
-
-
-                    if (
-                        !music.isPlaying &&
-                        !music.currentTrack
-                    ) {
-
-                        await playNext(
-                            guildId
-                        );
-                    }
-
-
-                    return;
-                }
-
-
-                /* =====================================
-                   YOUTUBE VIDEO LINK
-                ===================================== */
-
-                if (
-                    isYouTubeUrl(
-                        query
-                    )
-                ) {
-
-                    statusMessage =
-                        await message.reply(
-                            "🔎 Getting the YouTube video..."
-                        );
-
-
-                    const track =
-                        await getVideoInfo(
-                            query
-                        );
-
-
-                    if (!track) {
-
-                        await statusMessage.edit(
-                            "❌ I couldn't read that YouTube link."
-                        );
-
-                        return;
-                    }
-
-
-                    const alreadyPlaying =
-                        music.isPlaying ||
-                        music.currentTrack;
-
-
-                    music.queue.push(
-                        track
-                    );
-
-
-                    await statusMessage.edit(
-
-                        alreadyPlaying
-
-                            ? "➕ Added to queue: **" +
-                              track.title +
-                              "**"
-
-                            : "🎵 Now playing: **" +
-                              track.title +
-                              "**"
-                    );
-
-
-                    if (
-                        !music.isPlaying &&
-                        !music.currentTrack
-                    ) {
-
-                        await playNext(
-                            guildId
-                        );
-                    }
-
-
-                    return;
-                }
-
-
-                /* =====================================
-                   OTHER URL
-                ===================================== */
-
-                if (
-                    isUrl(query)
-                ) {
-
-                    await message.reply(
-
-                        "❌ That link isn't a supported YouTube link.\n\n" +
-
-                        "Use a YouTube video or YouTube playlist link."
-                    );
-
-                    return;
-                }
-
-
-                /* =====================================
-                   NORMAL SONG SEARCH
-                ===================================== */
-
-                statusMessage =
-                    await message.reply(
-
-                        "🔎 Searching YouTube for **" +
-                        query +
-                        "**..."
-                    );
-
-
-                const track =
-                    await searchYouTube(
-                        query
-                    );
-
-
-                if (!track) {
-
-                    await statusMessage.edit(
-                        "❌ I couldn't find that song."
-                    );
-
-                    return;
-                }
-
-
-                const alreadyPlaying =
-                    music.isPlaying ||
-                    music.currentTrack;
-
-
-                music.queue.push(
-                    track
-                );
-
-
-                await statusMessage.edit(
-
-                    alreadyPlaying
-
-                        ? "➕ Added to queue: **" +
-                          track.title +
-                          "**"
-
-                        : "🎵 Now playing: **" +
-                          track.title +
-                          "**"
-                );
-
-
-                if (
-                    !music.isPlaying &&
-                    !music.currentTrack
-                ) {
-
-                    await playNext(
-                        guildId
-                    );
-                }
-
-            } catch (error) {
-
-                console.error(
-                    "Play command error:",
-                    error.message
-                );
-
-
-                try {
-
-                    if (
-                        statusMessage
-                    ) {
-
-                        await statusMessage.edit(
-
-                            "❌ Something went wrong:\n" +
-                            error.message
-                        );
-
-                    } else {
-
-                        await message.reply(
-
-                            "❌ Something went wrong:\n" +
-                            error.message
-                        );
-                    }
-
-                } catch (sendError) {
-
-                    console.error(
-                        "Failed to send error message:",
-                        sendError.message
-                    );
-                }
-            }
-
-            return;
-        }
-
-
-        /* =================================================
-           QUEUE
-        ================================================= */
-
-        if (
-            lowerCommand === "queue"
-        ) {
-
-            if (
-                !music.currentTrack &&
-                music.queue.length === 0
-            ) {
-
-                await message.reply(
-                    "📭 The queue is empty."
-                );
-
-                return;
-            }
-
-
-            const lines = [];
-
-
-            if (
-                music.currentTrack
-            ) {
-
-                lines.push(
-
-                    "🎵 **Now playing:**",
-
-                    music.currentTrack.title
-                );
-            }
-
-
-            if (
-                music.queue.length > 0
-            ) {
-
-                lines.push(
-
-                    "",
-
-                    "📋 **Up next:**"
-                );
-
-
-                const displayQueue =
-                    music.queue.slice(
-                        0,
-                        15
-                    );
-
-
-                displayQueue.forEach(
-
-                    function (
-                        track,
-                        index
-                    ) {
-
-                        lines.push(
-
-                            (index + 1) +
-                            ". " +
-                            track.title
-                        );
-                    }
-                );
-
-
-                if (
-                    music.queue.length > 15
-                ) {
-
-                    lines.push(
-
-                        "",
-
-                        "...and " +
-                        (
-                            music.queue.length -
-                            15
-                        ) +
-                        " more."
-                    );
-                }
-            }
-
-
-            await message.reply(
-                lines.join("\n")
-            );
-
-            return;
-        }
-
-
-        /* =================================================
-           SKIP
-        ================================================= */
-
-        if (
-            lowerCommand === "skip"
-        ) {
-
-            if (
-                !music.currentTrack
-            ) {
-
-                await message.reply(
-                    "Nothing is currently playing."
-                );
-
-                return;
-            }
-
-
-            music.playbackId++;
-
-
-            if (
-                music.currentProcess
-            ) {
-
-                try {
-
-                    music.currentProcess.kill();
-
-                } catch (error) {}
-
-                music.currentProcess =
-                    null;
-            }
-
-
-            try {
-
-                music.player.stop(
-                    true
-                );
-
-            } catch (error) {}
-
-
-            music.currentTrack =
-                null;
-
-            music.isPlaying =
-                false;
-
-
-            if (
-                music.queue.length > 0
-            ) {
-
-                await message.reply(
-                    "⏭️ Skipped. Playing the next song..."
-                );
-
-
-                await playNext(
-                    guildId
-                );
-
-            } else {
-
-                await message.reply(
-                    "⏭️ Skipped. The queue is empty."
-                );
-            }
-
-            return;
-        }
-
-
-        /* =================================================
-           STOP
-        ================================================= */
-
-        if (
-            lowerCommand === "stop"
-        ) {
-
-            music.queue =
-                [];
-
-
-            stopGuildAudio(
-                guildId
-            );
-
-
-            await message.reply(
-                "⏹️ Stopped the music and cleared the queue."
-            );
-
-            return;
-        }
-
-
-        /* =================================================
-           LEAVE
-        ================================================= */
-
-        if (
-            lowerCommand === "leave"
-        ) {
-
-            music.queue =
-                [];
-
-
-            stopGuildAudio(
-                guildId
-            );
-
-
-            if (
-                music.connection
-            ) {
-
-                try {
-
-                    music.connection.destroy();
-
-                } catch (error) {}
-
-                music.connection =
-                    null;
-            }
-
-
-            await message.reply(
-                "👋 Left the voice channel."
-            );
-
-            return;
-        }
-
-        /* =================================================
-           STICKY
-        ================================================= */
-        
-        if (
-            lowerCommand === "sticky"
-        ) {
-        
-            if (
-                !message.member.permissions.has(
-                    PermissionsBitField.Flags.ManageMessages
-                )
-            ) {
-        
-                await message.reply(
-                    "You need the Manage Messages permission to do that."
-                );
-        
-                return;
-            }
-        
-        
-            const content =
-                message.content
-                    .slice(PREFIX.length)
-                    .trim()
-                    .slice(command.length)
-                    .trim();
-        
-        
-            if (!content) {
-        
-                await message.reply(
-                    "**Usage:** `!sticky <your note>`"
-                );
-        
-                return;
-            }
-        
-        
-            if (content.length > 1900) {
-        
-                await message.reply(
-                    "That note is too long. Keep it under 1900 characters."
-                );
-        
-                return;
-            }
-        
-        
-            const old =
-                stickies[message.channel.id];
-        
-            stickies[message.channel.id] = {
-        
-                content: content,
-        
-                lastMessageId:
-                    old
-                        ? old.lastMessageId
-                        : null
-            };
-        
-            clearTimeout(
-                stickyTimers.get(message.channel.id)
-            );
-        
-            await repostSticky(
-                message.channel
-            );
-        
-            return;
-        }
-        
-        
-        /* =================================================
-           UNSTICKY
-        ================================================= */
-        
-        if (
-            lowerCommand === "unsticky"
-        ) {
-        
-            if (
-                !message.member.permissions.has(
-                    PermissionsBitField.Flags.ManageMessages
-                )
-            ) {
-        
-                await message.reply(
-                    "You need the Manage Messages permission to do that."
-                );
-        
-                return;
-            }
-        
-        
-            const sticky =
-                stickies[message.channel.id];
-        
-            if (!sticky) {
-        
-                await message.reply(
-                    "There's no sticky note in this channel."
-                );
-        
-                return;
-            }
-        
-        
-            if (sticky.lastMessageId) {
-        
-                const old =
-                    await message.channel.messages
-                        .fetch(sticky.lastMessageId)
-                        .catch(function () {
-                            return null;
-                        });
-        
-                if (old) {
-        
-                    await old.delete().catch(
-                        function () {}
-                    );
-                }
-            }
-        
-            clearTimeout(
-                stickyTimers.get(message.channel.id)
-            );
-        
-            delete stickies[message.channel.id];
-        
-            saveStickies();
-        
-            await message.reply(
-                "📌 Sticky note removed."
-            );
-        
-            return;
-        }
-
-        
-
-        /* =================================================
-           HELP
-        ================================================= */
-
-        if (
-            lowerCommand === "help"
-        ) {
-
-            await message.reply(
-
-                [
-                    "**🎵 QCPD MUSIC BOT COMMANDS**",
-
-                    "",
-
-                    "`!play <song>` — Search YouTube",
-
-                    "`!play <YouTube link>` — Play a video",
-
-                    "`!play <YouTube playlist>` — Add playlist",
-
-                    "`!queue` — Show queue",
-                    
-                    "`!sticky <note>` — Keep a note at the bottom of the channel",
-    
-                    "`!unsticky` — Remove the sticky note",
-
-                    "`!pause` — Pause the music",
-
-                    "`!resume` — Resume the music",
-
-                    "`!stop` — Stop and clear queue",
-
-                    "`!join` — Join voice channel",
-
-                    "`!leave` — Leave voice channel",
-
-                    "`!ping` — Check latency",
-
-                    "`!hi` — Say hi",
-
-                    "`!help` — Show commands"
-
-                ].join("\n")
-            );
-
-            return;
-        }
-    }
-);
-
-
-/* =========================================================
-   START BOT
-========================================================= */
-
-async function startBot() {
-
-    try {
-
-        setupYouTubeCookies();
-
-
-        await setupYtDlp();
-
-
-        console.log(
-            "Logging into Discord..."
-        );
-
-
-        await client.login(
-            process.env.TOKEN
-        );
-
-
-        console.log(
-            "Discord login successful."
-        );
-
-    } catch (error) {
-
-        console.error(
-            "Failed to start bot:",
-            error
-        );
-
-        process.exit(1);
-    }
-}
-
-
-startBot();
+module.exports = {
+  openTrackStream,
+  searchYouTube,
+  getVideoInfo,
+  getPlaylist,
+  isYouTubeUrl,
+  isPlaylistUrl,
+  SOURCE_ATTEMPTS,
+  DATA_DIR,
+};
