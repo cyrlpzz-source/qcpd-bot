@@ -184,13 +184,32 @@ let ytFlags = [];
 ========================================================= */
 
 function readCookieEnv() {
-  const chunks = Object.keys(process.env)
-    .filter((key) => /^YOUTUBE_COOKIES_\d+$/.test(key))
-    .sort((a, b) => Number(a.split("_").pop()) - Number(b.split("_").pop()))
-    .map((key) => process.env[key] || "");
+  // FadeHost's environment table is one KEY=value per line, so a raw
+  // cookies.txt cannot be entered there; the base64 form can.
+  const b64 = collectEnvParts("YOUTUBE_COOKIES_B64");
+  if (b64) {
+    const decoded = Buffer.from(b64.replace(/\s+/g, ""), "base64").toString("utf8");
+    if (!/\t/.test(decoded)) {
+      logError("cookies: YOUTUBE_COOKIES_B64 did not decode to a cookies.txt — paste it again without edits");
+      return "";
+    }
+    return decoded;
+  }
 
-  if (chunks.some(Boolean)) return chunks.join("");
-  return process.env.YOUTUBE_COOKIES || "";
+  const raw = collectEnvParts("YOUTUBE_COOKIES");
+  if (!raw) return "";
+  // Numbered pieces are joined with newlines because a form field cannot hold them.
+  return /\t/.test(raw) ? raw : raw.replace(/\\n/g, "\n");
+}
+
+function collectEnvParts(prefix) {
+  const numbered = Object.keys(process.env)
+    .filter((key) => new RegExp(`^${prefix}_\\d+$`).test(key))
+    .sort((a, b) => Number(a.split("_").pop()) - Number(b.split("_").pop()))
+    .map((key) => (process.env[key] || "").trim());
+
+  if (numbered.some(Boolean)) return numbered.join("");
+  return (process.env[prefix] || "").trim();
 }
 
 function writeCookieFile() {
@@ -224,8 +243,14 @@ let cookiesReady = false;
    YOUTUBE LOOKUPS
 ========================================================= */
 
+// Escape hatch for hosts whose IP YouTube has flagged: a different player
+// client sometimes answers where the default one demands a sign-in.
+// Only tv_simul and mweb_safari still served WebM/Opus when this was written.
+const PLAYER_CLIENT = (process.env.YTDLP_PLAYER_CLIENT || "").trim();
+
 function baseArgs(extra = []) {
   const args = ["--no-warnings", "--no-progress", ...extra, ...ytFlags];
+  if (PLAYER_CLIENT) args.push("--extractor-args", `youtube:player_client=${PLAYER_CLIENT}`);
   if (cookiesReady) args.push("--cookies", COOKIE_FILE);
   return args;
 }
@@ -1054,6 +1079,7 @@ async function main() {
       .catch(() => "");
     ytFlags = await detectYtDlpFlags();
     log(`yt-dlp ${version || "unknown version"} ready (flags: ${ytFlags.length ? ytFlags.join(" ") : "none"})`);
+    if (PLAYER_CLIENT) log(`yt-dlp player client: ${PLAYER_CLIENT}`);
   }
 
   if (!FFMPEG) log("ffmpeg not present — Opus-passthrough playback only");

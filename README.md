@@ -56,6 +56,11 @@ queued.
 If you see stuttering while several servers play at once, the plan is the
 limit, not the code.
 
+The free plan also caps outbound traffic at 1 GB per day. Audio comes down at
+roughly 60 MB per hour, so a bot that plays all day for several servers can run
+into that; it is a plan limit, and the first thing to check if YouTube suddenly
+stops answering on day two.
+
 ### Files
 
 The container filesystem is read-only except `/data`, and a redeploy resets the
@@ -64,15 +69,33 @@ application directory. Stickies and the cookie file live under `/data` (or
 
 ## YouTube blocking the server
 
-Datacenter IPs often get *"Sign in to confirm you're not a bot"*. Fix it with
-cookies from a Google account you are willing to use for this:
+FadeHost's containers come from datacenter IP ranges, and YouTube answers those
+with *"Sign in to confirm you're not a bot"*. The bot logs it as
+`could not start "...": ... Sign in to confirm you're not a bot`. Two fixes,
+best first.
 
-1. Export cookies in Netscape format with a browser extension into `cookies.txt`.
-2. Panel → your bot → **Files** → upload it under `/data`.
-3. Set `YOUTUBE_COOKIES_FILE=/data/cookies.txt` and redeploy.
+**A. Give the bot cookies from a Google account.** Use a spare account, not
+your main one — Google can flag an account used this way.
 
-If the panel will not take a file that large, run `node split-cookies.js` and
-paste the pieces into `YOUTUBE_COOKIES_1`, `YOUTUBE_COOKIES_2`, ... in order.
+1. In a browser signed in to that account, go to youtube.com and accept the
+   cookie banner.
+2. Export with a "Get cookies.txt LOCALLY" style extension, Netscape format.
+3. Panel → your bot → **Files** tab → upload it as `cookies.txt` (the tab only
+   shows `/data`).
+4. **Settings → Environment variables** → add
+   `YOUTUBE_COOKIES_FILE=/data/cookies.txt` → Save. The app restarts itself.
+
+If the Files tab will not take the upload, encode it instead: run
+`node split-cookies.js cookies.txt`, then paste the `cookies_b64_N.txt` files
+into `YOUTUBE_COOKIES_B64_1`, `YOUTUBE_COOKIES_B64_2` ... in order. FadeHost
+stores one `KEY=value` per line, so the raw file cannot be pasted as text —
+that is why this route is base64.
+
+**B. Try a different YouTube player client.** Set `YTDLP_PLAYER_CLIENT` to
+`tv_simul` or `mweb_safari` and restart. Some clients answer where the default
+one is blocked, and those two still serve WebM/Opus, so passthrough survives.
+This is a gamble on how YouTube has classified the IP; cookies are the durable
+fix.
 
 Never commit a cookie file. It holds a live Google session.
 
@@ -97,6 +120,8 @@ All optional; defaults are in `.env.example`.
 | `DATA_DIR` | `/data`, then temp, then repo | Writable directory |
 | `YOUTUBE_COOKIES_FILE` | — | Netscape cookie file to use |
 | `YOUTUBE_COOKIES`, `YOUTUBE_COOKIES_n` | — | Cookie text via environment |
+| `YOUTUBE_COOKIES_B64`, `YOUTUBE_COOKIES_B64_n` | — | Base64 cookies, for panels that store one line per value |
+| `YTDLP_PLAYER_CLIENT` | — | Force a YouTube player client, e.g. `tv_simul` |
 | `MAX_QUEUE` | `200` | Queue cap per server |
 | `EMPTY_CHANNEL_LEAVE_MIN` | `2` | Leave after this many minutes with no listeners (`0` disables) |
 | `IDLE_LEAVE_MIN` | `5` | Leave after this many minutes with nothing queued (`0` disables) |
