@@ -30,7 +30,10 @@ if (!fs.existsSync(input)) {
 }
 
 const content = fs.readFileSync(input, "utf8");
-const rows = content.split("\n").filter((line) => line && !line.startsWith("#"));
+// #HttpOnly_ lines are real cookie rows, not comments.
+const rows = content
+  .split("\n")
+  .filter((line) => line && (!line.startsWith("#") || line.startsWith("#HttpOnly_")));
 if (!rows.some((line) => line.includes("\t"))) {
   console.error(`${input} has no tab-separated cookie rows - that is not a Netscape cookies.txt.`);
   process.exit(1);
