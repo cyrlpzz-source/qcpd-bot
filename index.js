@@ -224,27 +224,31 @@ function collectEnvParts(prefix) {
 
 // A panel upload can land in the data dir or the app checkout, and one mistyped
 // character in the environment table hides the whole file, so the usual names
-// are tried before the variable alone decides whether cookies exist.
-function findCookieFile() {
+// are tried before the variable alone decides whether cookies exist. Ranked so a
+// real upload beats the copy below, which yt-dlp prunes a little on every run.
+function findCookieFiles() {
   const configured = (process.env.YOUTUBE_COOKIES_FILE || "").trim();
   const candidates = [
     configured,
     path.join(DATA_DIR, "cookies.txt"),
-    path.join(DATA_DIR, "youtube-cookies.txt"),
     path.join(__dirname, "cookies.txt"),
+    COOKIE_FILE,
   ].filter(Boolean);
 
+  const found = [];
   for (const candidate of candidates) {
     try {
-      if (fs.statSync(candidate).isFile()) return candidate;
+      if (!fs.statSync(candidate).isFile()) continue;
+      if (!found.includes(candidate)) found.push(candidate);
     } catch { /* not there */ }
   }
-  if (configured) logError(`cookies: ${configured} was set but is not a file here`);
-  return "";
+  if (!found.length && configured) logError(`cookies: ${configured} was set but is not a file here`);
+  return found;
 }
 
-// Row count and a signed-in marker, so the log says whether the upload is the
-// cookie file that was intended rather than an older or signed-out export.
+// Row count plus a Google check, so the log distinguishes "wrong file" from
+// "right file, signed out" without claiming more than a jar yt-dlp has rewritten
+// can support: LOGIN_INFO is the only true sign-in marker and write-back drops it.
 function describeCookieFile(file) {
   let text = "";
   try {
@@ -253,8 +257,8 @@ function describeCookieFile(file) {
     return "unreadable";
   }
   const rows = text.split("\n").filter((line) => line && (!line.startsWith("#") || line.startsWith("#HttpOnly_")));
-  const signedIn = /\t(LOGIN_INFO|__Secure-1PSID|__Secure-3PSID)\t/.test(text);
-  return `${rows.length} ${rows.length === 1 ? "cookie" : "cookies"}${signedIn ? "" : ", no sign-in cookie found"}`;
+  const google = /\t(SID|HSID|SSID|SAPISID|LOGIN_INFO|__Secure-[13]PSID)\t/.test(text);
+  return `${rows.length} ${rows.length === 1 ? "cookie" : "cookies"}${google ? "" : ", no Google cookies here"}`;
 }
 
 // Where the file manager actually put the upload is the one question a log can
@@ -269,27 +273,40 @@ function listDataDir() {
 }
 
 function writeCookieFile() {
-  const fromFile = findCookieFile();
+  const found = findCookieFiles();
+  // The copy is the jar yt-dlp left behind, and it throws away rows on every
+  // run, so an upload or an environment value both outrank it.
+  const fromFile = found.find((file) => path.resolve(file) !== path.resolve(COOKIE_FILE)) || "";
+  const raw = fromFile ? "" : readCookieEnv();
   try {
     if (fromFile) {
       if (path.resolve(fromFile) !== path.resolve(COOKIE_FILE)) {
         fs.copyFileSync(fromFile, COOKIE_FILE);
         fs.chmodSync(COOKIE_FILE, 0o600);
       }
-      log(`cookies: loaded ${describeCookieFile(fromFile)} from ${fromFile}`);
+      // Naming the runners-up shows whether a deploy wiped the upload.
+      const others = found
+        .filter((file) => file !== fromFile)
+        .map((file) => `${file} (${describeCookieFile(file)})`)
+        .join(", ");
+      log(`cookies: loaded ${describeCookieFile(fromFile)} from ${fromFile}${others ? ` | also present: ${others}` : ""}`);
       return true;
     }
 
-    const raw = readCookieEnv();
-    if (!raw) {
-      log("cookies: none configured, running anonymously");
-      listDataDir();
-      return false;
+    if (raw) {
+      fs.writeFileSync(COOKIE_FILE, raw, { encoding: "utf8", mode: 0o600 });
+      log(`cookies: wrote ${raw.length} bytes to ${COOKIE_FILE}`);
+      return true;
     }
 
-    fs.writeFileSync(COOKIE_FILE, raw, { encoding: "utf8", mode: 0o600 });
-    log(`cookies: wrote ${raw.length} bytes to ${COOKIE_FILE}`);
-    return true;
+    if (found.length) {
+      log(`cookies: resuming ${describeCookieFile(COOKIE_FILE)} from ${COOKIE_FILE}, left by an earlier run`);
+      return true;
+    }
+
+    log("cookies: none configured, running anonymously");
+    listDataDir();
+    return false;
   } catch (error) {
     logError("cookies: could not prepare cookie file:", error.message);
     return false;

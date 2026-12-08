@@ -92,6 +92,13 @@ environment variable no longer loses the cookies. If it still says
 `none configured`, the next line lists what is actually in the data directory,
 which shows where the panel put the upload.
 
+Upload into the **data** directory rather than the app folder if the file
+manager offers both: the app folder is a deployment checkout and can be replaced,
+while the data directory survives. The bot also keeps a working copy named
+`youtube-cookies.txt` in the data directory, and yt-dlp prunes a few rows from it
+on every run, so the copy is used only when no upload is present — the log marks
+that case with `resuming … left by an earlier run`.
+
 If the Files tab will not take the upload, encode it instead: run
 `node split-cookies.js cookies.txt`, then paste the `cookies_b64_N.txt` files
 into `YOUTUBE_COOKIES_B64_1`, `YOUTUBE_COOKIES_B64_2` ... in order. FadeHost
